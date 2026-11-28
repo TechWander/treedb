@@ -95,9 +95,9 @@ fn rowput(table: &str, key: &str, val: &str, cond_col: u32, cond_val: &str) -> O
     }
 }
 
-/// 45 个 op 变体的语料，每条都带能让它走到真实分支的参数（视图/文件名/表名
+/// 46 个 op 变体的语料，每条都带能让它走到真实分支的参数（视图/文件名/表名
 /// 取自下面 `seed` 播好的状态，所以视图 id 由调用方递进来）。加新 op 必须同时
-/// 补这里 —— 最后两个计数断言就是报警器。
+/// 补这里 —— 下面 `tags_are_a_set` 与最后两个计数断言就是报警器。
 fn corpus(v: u32) -> Vec<Op> {
     let name = |s: &str| s.as_bytes().to_vec();
     vec![
@@ -178,7 +178,24 @@ fn corpus(v: u32) -> Vec<Op> {
         Op::VersionBegin { client_proto: treedb::engine::PROTOCOL_VERSION },
         Op::AuthBegin { client_nonce: [0x11; NONCE_LEN] },
         Op::AuthFinish { mac: [0x22; DIGEST_LEN] },
+        // v9 的记录层协商：`want=1` 是「要加密」的正常形状（`want=0` 是显式拒绝，
+        // 服务端按 EADV 回，两条都在 `tests/record.rs` 里钉语义；这里只要它在
+        // 三档里落对档 —— 它是控制面，绝不进只读工作池，也绝不被副本拒成 EROFS）。
+        Op::SecureBegin { want: 1 },
     ]
+}
+
+/// 语料必须是**集合**而不是列表：一条变体出现两遍，上面两个计数就双双对得上而
+/// 某个真变体根本没被登记 —— 那正是「加了 op 忘了分类」唯一能藏住的形状。
+/// `tag()` 是每个变体的唯一线号（`encode`/`decode` 以它为准），所以拿它当身份。
+#[test]
+fn tags_are_a_set() {
+    let cs = corpus(1);
+    let mut tags: Vec<u16> = cs.iter().map(|o| o.tag()).collect();
+    let n = tags.len();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(tags.len(), n, "语料里有重复的 op tag：计数会掩盖漏登记的变体");
 }
 
 /// 播一个"每条只读 op 都能真查到东西"的小状态，返回种子视图 id。
@@ -229,9 +246,9 @@ fn readonly_classification_matches_translate() {
         }
     }
     let cs_len = cs.len();
-    assert_eq!(cs_len, 45, "op 语料必须覆盖全部变体");
+    assert_eq!(cs_len, 46, "op 语料必须覆盖全部变体");
     assert_eq!(ro, 15, "只读 op 数变了：分派表、这里和 DESIGN.md §4.2 分组表要一起改");
-    assert_eq!(wr, 30, "非只读 op 数变了：同上");
+    assert_eq!(wr, 31, "非只读 op 数变了：同上");
 }
 
 /// 三档划分必须穷举且两两不交：只读 / 真写 / 控制面。
@@ -256,9 +273,9 @@ fn ops_partition_into_three_classes() {
     }
     assert_eq!(
         (ro, wr, ctl),
-        (15, 22, 8),
-        "三档的分布：只读 15 / 真写 22 / 控制面 8（Stats、Checkpoint、Shutdown、WalFetch、\
-         SnapFetch、VersionBegin、AuthBegin、AuthFinish）"
+        (15, 22, 9),
+        "三档的分布：只读 15 / 真写 22 / 控制面 9（Stats、Checkpoint、Shutdown、WalFetch、\
+         SnapFetch、VersionBegin、AuthBegin、AuthFinish、SecureBegin）"
     );
     // 语料覆盖全部变体，因此三档之和就是 op 总数。
     assert_eq!(ro + wr + ctl, cs.len());
