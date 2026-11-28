@@ -209,6 +209,7 @@
         <li><a href="#s3-dura">durability 三档</a></li>
         <li><a href="#s3-client">客户端连接</a></li>
         <li><a href="#s3-auth">认证握手</a></li>
+        <li><a href="#s3-secure">记录层（v9）</a></li>
       </ul>
     </li>
     <li><a href="#s4">使用指南</a>
@@ -262,7 +263,7 @@
   </ol>
   <div class="meta">
     对应 <code>DESIGN.md</code> v0.4.0+<br>
-    当前 HEAD <code>v0.7.0</code>
+    当前 HEAD <code>v0.10.0</code>（<code>PROTOCOL_VERSION 9</code>）
   </div>
 </nav>
 
@@ -277,8 +278,8 @@
   </p>
   <div class="badges">
     <span>单二进制 · 一个目录</span>
-    <span>52 个 op</span>
-    <span>协议版本 6</span>
+    <span>46 个 op</span>
+    <span>协议版本 9</span>
     <span>默认依赖仅 libc + thiserror</span>
   </div>
 </header>
@@ -314,7 +315,7 @@
 <thead><tr><th>层</th><th>实现</th><th>关键位置</th></tr></thead>
 <tbody>
 <tr><td>前端</td><td>单进程 epoll；<code>--workers N</code> 时 N 条线程各自 <code>accept</code>（<code>SO_REUSEPORT</code>）、各自收发；只读 op 就地并行算</td><td><code>src/net/multi.rs</code>、<code>src/net/server.rs</code></td></tr>
-<tr><td>线协议</td><td>自定义二进制帧，<code>PROTOCOL_VERSION = 6</code>；52 个 op，两个布尔判据切成 22 只读 / 23 真写 / 7 控制面三档</td><td><code>src/engine/model.rs</code>、<code>src/net/codec.rs</code></td></tr>
+<tr><td>线协议</td><td>自定义二进制帧，<code>PROTOCOL_VERSION = 9</code>（常量在 <code>src/engine/mod.rs</code>）；46 个 op，两个布尔判据切成 15 只读 / 22 真写 / 9 控制面三档 —— 这三个数是断言而不是散文：<code>tests/read_scaling.rs::ops_partition_into_three_classes</code> 逐条数过，同文件的语料必须覆盖全部变体</td><td><code>src/engine/model.rs</code>、<code>src/net/codec.rs</code></td></tr>
 <tr><td>状态机</td><td>全内存；<code>Engine.state: Arc&lt;RwLock&lt;State&gt;&gt;</code>，worker 走读锁，唯一提交线程持 <code>&amp;mut Engine</code></td><td><code>src/engine/core.rs</code>、<code>src/engine/mem.rs</code></td></tr>
 <tr><td>写路径</td><td>CRC32 WAL + 组提交：一轮里所有连接 staged 的写打成一个 <code>WalBatch</code>，只做一次 <code>fsync</code></td><td><code>Engine::commit_batch</code></td></tr>
 <tr><td>checkpoint</td><td>快照 + 16 字节自校验尾巴（crc + seq + magic）；同步档 <code>wal.reset()</code>，自动档 <code>truncate_before</code></td><td><code>src/engine/snap.rs</code>、<code>src/engine/core.rs</code></td></tr>
@@ -634,9 +635,41 @@ head <span class="f">-c</span> 32 /dev/urandom | xxd <span class="f">-p</span> &
 
 <div class="box note">
   <span class="t">认证只管「你是谁」，不管「你能干什么」</span>
-  <p>一把密钥开整扇门：握手通过后 52 个 op 全部可用，包括 <code>Shutdown</code> 与
-  <code>Checkpoint</code>。不做授权、不做审计级隔离、不加密传输（明文 TCP）、不防字典攻击、
-  也不能证明对端是「当前主」而不是一个旧主。这四条写在 DESIGN §4.4 末尾与 §8 第 13 条。</p>
+  <p>一把密钥开整扇门：握手通过后全部 op 都可用（op 数与三档划分见 §1 架构表，
+  那里指向逐条数过它们的断言），包括 <code>Shutdown</code> 与 <code>Checkpoint</code>。
+  认证本身不做授权、不做审计级隔离、不防字典攻击、也不能证明对端是「当前主」而不是
+  一个旧主 —— 这四条写在 DESIGN §4.4 末尾与 §8 第 13 条。<strong>传输机密性已经不在
+  这四条里了</strong>：v9 起带密钥的连接在认证之后默认再切一层 ChaCha20-Poly1305 AEAD
+  记录层（见下一节）；不带密钥的连接仍按设计跑明文。</p>
+</div>
+
+<h3 id="s3-secure">记录层（v9：<code>SecureBegin</code> / <code>SecureOk</code>，带密钥默认开）</h3>
+<p>认证只回答「你是谁」，它不加密数据。v9 在同一把集群密钥之上追加一个<strong>可选</strong>阶段：
+认证之后客户端发 <code>SecureBegin { want: 1 }</code>，服务端回 <code>SecureOk { suite: 1 }</code>，
+<strong>这两拍是最后两拍明文</strong>，此后整条帧流都装进 AEAD 记录（自写的 ChaCha20-Poly1305，
+RFC 8439 官方向量钉住；密钥由 HKDF-SHA256 从会话派生、双向分离、序号编进 nonce）。
+于是线上不再有「裸 TCP + 长度前缀」那种可读的字节 —— 副本线（<code>treedb-standby</code> 对主的
+<code>SnapFetch</code> / <code>WalFetch</code>）带密钥时同样自动走记录层，跨机拉全量状态不再明文。</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>组合</th><th>结果</th><th>为什么这样定</th></tr></thead>
+<tbody>
+<tr><td>带密钥客户端 → v9 服务端</td><td class="ok">记录层</td><td>默认协商；客户端把「被降级」当建连失败，绝不静默回明文</td></tr>
+<tr><td>带密钥客户端 → v8 服务端</td><td class="no">建连失败</td><td>旧服务端不认识 op tag <code>0x0093</code>，同一段字节两边解释不同，所以 <code>PROTOCOL_VERSION</code> 必须 +1（DESIGN §4.1 判据）</td></tr>
+<tr><td>明文客户端 → v9 服务端</td><td class="part">明文</td><td>升级窗口刻意保留；<code>--require-secure</code> 把「可选」翻成「必须」，认证过但未加密的连接每个数据 op 拿 <code>EADV</code></td></tr>
+<tr><td>无密钥（默认）</td><td class="part">明文 TCP</td><td>认证与加密都是可选的、默认关；要机密又不想配密钥，就套 stunnel / WireGuard / 内网</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+  <span class="t">它不是 TLS，也别把它当 TLS 用</span>
+  <p>没有证书、没有 PKI、没有会话票据：密钥还是那把 32 字节随机值，<strong>分发与轮换仍然是运维的事</strong>。
+  它也<strong>不防流量分析</strong> —— 记录长度就是明文帧长 + 16，中间人看得见谁在什么时候发了多大一帧，
+  也随时能 RST 掉这条连接。线上形状、代价实测与「防不住什么」见 DESIGN §4.5；实现在
+  <code>src/net/record.rs</code>（派生 / 协商 / 收发）与 <code>src/net/chacha20poly1305.rs</code>（原语）；
+  A/B 用的显式明文逃生口是 <code>connect_auth_plain</code>。</p>
 </div>
 </section>
 
@@ -1078,7 +1111,7 @@ cp <span class="f">-a</span> /var/lib/treedb /backup/treedb-$(date +%F)
 <tbody>
 <tr><td>PITR</td><td>不开归档时只能还原到「最近一次快照 + 其后的尾日志」这一条线；开了 <code>--archive-dir</code>，checkpoint 抹历史前先把 WAL 段与将被覆盖的快照拷进归档，<code>treedb-pitr --to-seq N</code> 便可落在两次 checkpoint 之间的任意一条 op 末尾</td><td>§6.11 / §8 第 14 条</td></tr>
 <tr><td class="no">无增量备份</td><td>每次都是整目录拷贝或整份 dump</td><td>§6.7</td></tr>
-<tr><td class="no">无加密备份</td><td>dump 与目录都是明文；传输也是明文 TCP</td><td>§6.9 / §8 第 13 条</td></tr>
+<tr><td class="no">无静态加密</td><td>dump 与数据目录仍是明文（没有 keystore，也没有磁盘加密方案）；<strong>在途已不是明文</strong> —— v9 带密钥的连接走 AEAD 记录层（§3 记录层），所以备份传输的机密性跟服务端同一个开关，落盘之后归文件系统与运维</td><td>§6.9 / §8 第 13 条 / DESIGN §4.5</td></tr>
 <tr><td class="no">热拷贝切点不可控</td><td>能起服但不承诺还原点，不能报 RPO</td><td>§6.7 表格第 2 行</td></tr>
 <tr><td class="no">无归档保留策略</td><td>归档只增不减，清老段是运维的活（清之前得确认当锚点的快照还在）；且 <code>--archive-dir</code> 必须从第一天开着，关掉期间做过的 checkpoint 在归档里留洞</td><td>§6.11 / §8 第 14 条</td></tr>
 <tr><td class="part">副本异步</td><td>RPO = 停主那一刻的 lag，可到 0 但不是承诺</td><td>§6.6</td></tr>
@@ -1372,9 +1405,9 @@ bash benches/backup_probe.sh 2          <span class="c"># 备份三形状对拍<
 <tbody>
 <tr><td>查询语言</td><td>SQL、JOIN、排序、范围/前缀谓词、聚合、NULL/类型、外键/CHECK</td><td>只有 9 条表 op：主键读、索引列等值列举、键游标分页、计数</td></tr>
 <tr><td>事务</td><td>多语句事务、跨视图原子</td><td>单 op 原子；跨视图一致性由调用方负责</td></tr>
-<tr><td>用户体系</td><td>账号、角色、scope / ACL、租户、配额</td><td>只有集群共享密钥（默认关）；握手通过后 52 个 op 全部可用</td></tr>
-<tr><td>传输安全</td><td>TLS、加密握手</td><td>明文 TCP；需要就套 stunnel / WireGuard / 内网</td></tr>
-<tr><td>复制</td><td>同步复制、复制槽、级联副本、传输加密</td><td>只有异步 pull 副本；跟不上就重装快照</td></tr>
+<tr><td>用户体系</td><td>账号、角色、scope / ACL、租户、配额</td><td>只有集群共享密钥（默认关）；握手通过后全部 op 一律可用，没有按人按表的 scope（op 数见 §1 架构表）</td></tr>
+<tr><td>传输安全</td><td>TLS / X.509 / PKI / 会话票据</td><td>有自写的 AEAD 记录层（v9，§3 记录层）：带密钥默认加密，但它不是 TLS —— 密钥分发与轮换仍是你的事，且不防流量分析。<strong>不带密钥的连接仍是明文 TCP</strong>，需要就套 stunnel / WireGuard / 内网</td></tr>
+<tr><td>复制</td><td>同步复制、复制槽、级联副本</td><td>只有异步 pull 副本；跟不上就重装快照。副本线<strong>有</strong>传输加密：带密钥时 <code>SnapFetch</code>/<code>WalFetch</code> 走记录层，banner 的 <code>uplink=</code> 行印的是实际线形状</td></tr>
 <tr><td>高可用</td><td>自动故障转移、被降级者自知</td><td><code>--promote</code> 是人工离线动作；租约/心跳与自动切换<strong>不在近期计划</strong></td></tr>
 <tr><td>备份</td><td>冷拷、离线 dump/load、热副本、在线切面、WAL 归档、按 seq 的 PITR</td><td>六形状见 06 章；增量与加密不做，要日切可以夜间 <code>treedb-backup</code> 一份</td></tr>
 <tr><td>文件语义</td><td><code>open/read/write</code>、fd 表、<code>O_TRUNC</code>、POSIX 记录锁区间仲裁</td><td>只存元数据与引用账本；内容与 fd 语义在客户端侧</td></tr>
@@ -1459,8 +1492,8 @@ bash benches/backup_probe.sh 2          <span class="c"># 备份三形状对拍<
 
 <footer>
   <div class="row">
-    <span>文档对应版本：<code>v0.4.0+</code>（当前 HEAD <code>v0.7.0</code>，<code>PROTOCOL_VERSION 7</code>）</span>
-    <span>生成日期：2026-11-21，备份与 PITR 一节按 v0.7.0 实态复核于 2026-11-24</span>
+    <span>文档对应版本：<code>v0.4.0+</code>（当前 HEAD <code>v0.10.0</code>，<code>PROTOCOL_VERSION 9</code>：v8 强制版本往返，v9 记录层）</span>
+    <span>生成日期：2026-11-21，备份与 PITR 一节按 v0.7.0 实态复核于 2026-11-24；认证 / 传输安全 / 版本号与 op 计数口径按 v0.10.0 复核于 2026-11-28，其中 46 与 15/22/9 取自当轮 <code>cargo test --test read_scaling</code> 实跑</span>
   </div>
   <div class="row" style="margin-top:8px">
     <span>数字出处：<code>DESIGN.md</code> §4.4 / §5 / §6.6–6.9 / §7.3–7.13 / §8 / §11，
