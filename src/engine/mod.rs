@@ -33,7 +33,10 @@ pub use core::{
 };
 pub use dump::{Dump, DumpCounts, DUMP_MAGIC, DUMP_VERSION};
 pub use mem::{Log, State, SNAP_LEGACY_VERSION, SNAP_MAGIC, SNAP_TRAIL, SNAP_TRAIL_LEGACY, SNAP_VERSION};
-pub use model::{Names, Op, Reply, NONCE_LEN};
+pub use model::{
+    Names, Op, Reply, NONCE_LEN, OP_CONTROL, OP_COUNT, OP_NOT_READONLY, OP_READONLY, OP_TRUE_WRITE,
+    REPLY_COUNT,
+};
 pub use wal::Wal;
 
 /// 线协议单帧 payload 上限。目录 readdir 一次 10 万条也够；再大直接拒，

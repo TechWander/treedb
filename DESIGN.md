@@ -191,17 +191,19 @@ hash，不看这个字段，所以不影响任何构建；`v0.6.0` 是下一次�
 `Cargo.toml` 的 `version` 随它回到 `0.6.0`，两者重新对齐，此后逐版跟齐（`v0.8.0` =
 `0.8.0`、`v0.8.1` = `0.8.1`、`v0.9.0` = `0.9.0`、`v0.9.1` = `0.9.1`、`v0.10.0` = `0.10.0`）。
 
-test 现在分两档报（2026-11-26 在 v0.10.0 交付的树上实跑，含 §4.5 那批记录层套件）：默认档（纯引擎）
-`cargo test --release` = **327 passed / 0 failed / 4 ignored**（131 lib（其中 36 条是 `src/cli`
+test 现在分两档报（2026-11-28 在 v0.10.0 交付的树上实跑，含 §4.5 那批记录层套件）：默认档（纯引擎）
+`cargo test --release` = **332 passed / 0 failed / 4 ignored**（131 lib（其中 36 条是 `src/cli`
 自己的单测，§5.4；本轮 lib 新增 24 条 = `record.rs` 12 + `chacha20poly1305.rs` 12）+ 8 cli +
-36 engine_crud + 14 migrate + 22 replication + 12 net_protocol + 11 pitr + 8 read_scaling
+36 engine_crud + 14 migrate + 22 replication + 12 net_protocol + 11 pitr + 9 read_scaling
 + 7 crash_recovery + 7 delete_storm + 5 mixed_views + 8 batch + 12 table_bulk + 8 auth
 + 5 observe
 + 5 table_alter + 4 dump_restore +
 3 backup_online + 3 independence + 1 large_reply + 1 checkpoint_tail + 1 scale_connections
-+ 1 scale_restore + 8 record + 6 secure_channel；另 4 条带 `#[ignore]` —— 万级连接、
++ 1 scale_restore + 8 record + 6 secure_channel + 4 doc_numbers（文档数字对账：22 条规则钉 op/Reply/协议/包版本，§9 用例表逐行钉条数，
+  两份文档的档位总数自洽，四条测试各自带注入自测）；
+  另 4 条带 `#[ignore]` —— 万级连接、
 百万节点、64 MiB 快照收尾、记录层每字节测量 ——
-只手动跑，不计入 passed）；`--features postgres-compat` = **358 passed / 0 failed / 10 ignored**，多出的 31 条 = 过渡档自己的 30 条单测 +
+只手动跑，不计入 passed）；`--features postgres-compat` = **363 passed / 0 failed / 10 ignored**，多出的 31 条 = 过渡档自己的 30 条单测 +
 `concurrency.rs` 里那条
 不需要 PG 的拨号用例（剩下 6 条要真 PG，默认 `#[ignore]`，不计入 passed）。即 PG 只出现在
 `postgres-compat` 后面的 `src/pool`、`src/store`、
@@ -515,15 +517,15 @@ payload = tag: u16 | 字段…            （Op / Reply 各自的 tag 空间，R
 | 通用表 | `TableCreate` `TableDrop` `TableGet` `TableList` `TableAddColumn` `TableClear` `TableRename` `RowPut` `RowGet` `RowList` `RowRange` `RowDelete` `RowRangeDelete` `RowCount` |
 | 原子批 | `Batch` |
 
-46 个 op 分**三档**，两个布尔判据（`is_readonly` / `is_control`）恰好切出三块，
-两两不交、并起来是全集：
+46 个 op（`engine::OP_COUNT`）分**三档**，两个布尔判据（`is_readonly` / `is_control`）恰好切出
+三块，两两不交、并起来是全集：
 
 - **只读 15 个 = worker 可就地执行集**：`Ping` `ListViews` `Lookup` `Getattr`
   `Readlink` `ReadDir` `ReadDirPlus` `RefLookup` `LockQuery` `TableGet` `TableList` `RowGet`
   `RowList` `RowRange` `RowCount`；
 - **真写 22 个**：`!is_readonly() && !is_control()`，全部要过 WAL；
-- **控制面 8 个**：`Stats` `Checkpoint` `Shutdown` `WalFetch` `SnapFetch` `VersionBegin`
-  `AuthBegin` `AuthFinish`。
+- **控制面 9 个**：`Stats` `Checkpoint` `Shutdown` `WalFetch` `SnapFetch` `VersionBegin`
+  `AuthBegin` `AuthFinish` `SecureBegin`。
 
 前两档是语义分档，第三档是**执行位置**分档：控制面既不改状态也不产出 logs，
 但它必须在提交线程上跑 —— `Stats` 要读只有提交线程碰得到的计数器，
@@ -533,7 +535,9 @@ payload = tag: u16 | 字段…            （Op / Reply 各自的 tag 空间，R
 位置在事件循环，比提交线程还靠前一层（§4.4）；把它归进只读档会更贴近「不碰状态」
 这句字面意思，但那会让 worker 以为可以在自己手里就地算它，而它必须**串行于同连接
 的状态机进度**（`Gate` 是每连接一份的可变状态）。三档的现值由
-`tests/read_scaling.rs::ops_partition_into_three_classes` 钉住（15/22/8）。
+`tests/read_scaling.rs::ops_partition_into_three_classes` 钉住，用的就是 `OP_READONLY` /
+`OP_TRUE_WRITE` / `OP_CONTROL`（15/22/9）三个常量；文档里的这三个数由 `tests/doc_numbers.rs`
+与常量对账（它自带注入自测：把任一处文档数字改动一位，那条规则必须报漂移）。
 
 `Batch` 在只读那一档里是个**递归判据**：`ops.iter().all(|o| o.is_readonly())`。
 所以同一个 tag 既可能是只读（纯读批，走 worker、副本放行）也可能是真写（含一条写就
@@ -4217,12 +4221,12 @@ check-then-use 窗口：旧写法「`bind :0` 拿号 → `drop` → 交给服务
 | `tests/crash_recovery.rs` | **7** | §6.4；2026-11-21 加一条多 worker（`workers=4`）下 `kill -9` 的已 ack 写验收 —— 同一套断言在两条 ack 路径（默认同步档与 `--flush-pipeline`）上各跑一遍 |
 | `tests/backup_online.rs` | **3** | §6.10 的在线面：主静置时备份，停机取源目录 `State` 作期望，恢复后 **逐字段相等**，且「备份前后 `Ping` 都通」+ `backup → load → dump` 逐字节相同；主每 400 条换一代快照且持续写时，切面 `seq ∈ [备份前, 备份后]`、`nodes` 不倒退、恢复水位 = `dump.seq` 且 `wal_records == 0`；第三条起真进程钉退出码（2 参数 / 1 连不上）并验证 `--retries N` 真的转满 N 轮 |
 | `tests/pitr.rs` | **11** | §6.11 的归档与 PITR 十二面：归档段与源 WAL 前缀逐字节相同且其后只剩空洞、第二次 checkpoint 多一段 + 一份「将被覆盖」的快照；**后台旁路快照也归档且先拷旧快照再覆盖**（顺序错就把水位 `from` 那份字节永久抹掉）；目标落在两次 checkpoint 之间（归档锚点 + 归档段）与最后一次之后（数据目录快照 + 活 WAL）两条路径重放后状态逐字段相等、恢复目录能继续写；目标正好落在快照水位时零条重放；中途关掉归档后停在洞的左边（`history ends at`）；归档被外力丢一段时报缺口并指出下一个存在的 seq（`no record N` / `next one present is M`）；越过末尾拒绝；目标非空拒且一个字节不动（只允许多一个 `.lock`）；归档目录等于数据目录时开局就拒；不开归档时目录里只有快照 + WAL + `.lock`；**v0.7.0 的三条批量记录（25/26/27）严格落在两次 checkpoint 之间时从归档段重放**（`anchor == s1`、`from_wal == 0`、`from_archive > 0`，即同值消除没把批量记录省掉）且恢复目录行集也对、含三条批量 op 的尾巴恢复与停服冷 dump `encode()` 逐字节相同 |
-| `tests/read_scaling.rs` | **8** | 只读分派表逐条对 `translate`（判错一条就是丢写；语料 45 条全变体，钉住 45/15/30 三个数）、**三档划分穷举且两两不交**（`ops_partition_into_three_classes`，15/22/8，§4.2 与副本拒写的判据同源）、`workers=1/8` 答复逐条相同（负载含表读与 `ReadDirPlus`，混合批里把 CAS 写夹在读之间）、每连接流内顺序、一写多读不读到半截状态、`ops_total` 记上 worker 就地算的读、并行档下 `kill -9` 已 ack 的写全在（目录写与表写逐条交错）、**fd 复用不会把上一任的应答塞给新任** |
+| `tests/read_scaling.rs` | **9** | 只读分派表逐条对 `translate`（判错一条就是丢写；语料 46 条全变体，三个数取自 `OP_COUNT`/`OP_READONLY`/`OP_NOT_READONLY`＝46/15/31）、**三档划分穷举且两两不交**（`ops_partition_into_three_classes`，`OP_READONLY`/`OP_TRUE_WRITE`/`OP_CONTROL`＝15/22/9，§4.2 与副本拒写的判据同源）、**op tag 两两不同**（`tags_are_a_set`，防「同一条写两遍盖住一个漏登记的 op」）、`workers=1/8` 答复逐条相同（负载含表读与 `ReadDirPlus`，混合批里把 CAS 写夹在读之间）、每连接流内顺序、一写多读不读到半截状态、`ops_total` 记上 worker 就地算的读、并行档下 `kill -9` 已 ack 的写全在（目录写与表写逐条交错）、**fd 复用不会把上一任的应答塞给新任** |
 | `tests/batch.rs` | **8** | §5.1「原子批」的八面：批内顺序可见（`create` 后直接对刚分配的 ino `setattr`，`apply_seq` 只 +1）、一条失败整批不落且父目录三个属性逐字段不变（`msg` 带 `batch op #<i>: `，失败批预留的 ino 被回收）、通用表上同样原子（唯一索引冲突让整批零行）、**整批只占一条 WAL 记录**（把末条记录截到 payload 一半，重开后批内三个子 op 全不在而批前的视图仍在）、纯读批零日志且应答与逐条单发逐字段相等、空/超限/嵌套/控制面四种拒都在 `translate` 层给 `EINVAL` 且在解码层也能拦住越界与嵌套；**两条并发对抗**（真服务端 + 真 TCP + 真 fsync：4 个连接在同一对余额行上做 CAS 转账、另一个连接用只读批不断采样，`workers=1`/`8` 各跑一遍，断言 `a + b` 恒等于总额度且 `(seq, writes_total)` 增量恰好等于成功笔数；8 个连接抢同一个 `PUT_IF_ABSENT` 键只能有一个赢家） |
 | `tests/table_bulk.rs` | **12** | §5.1「批量形状」与「同值消除」的十二面：`TableClear` 拆行拆索引但留形状与 id（清完仍在 `TableList` 里）、**一次清空只推一个 seq**（`apply_seq` 差恰为 1）+ 砍掉尾字节的撕裂重放必须回到清空前（切点留在帧头里、只砍 payload 尾巴，因为这条只有 5 字节）、`RowRangeDelete` 跟 `RowRange` 同一条列规则（`ROW_PK` / 已索引列 / 未索引列 `EINVAL`）、**区间记录的宽度与命中数无关**（一条 `DelRange` < 40 B，一千条 `DelRow` 是它 500 倍以上，在编码层比字节）、三条新 `Log` 幂等（逐条手动 `apply` 两次与一次等价、整个 WAL 重放一遍仍是同一份 `State`）、`TableRename` 保留 id 且被顶替表级联拆干净（逐张数 `tables`/`rows`/`row_index`）、改名四个边界（空名/超长/`NOREPLACE`/`from == to`）、同值 `RowPut` 零日志零 fsync（三条闸门 `PUT_IF_ABSENT`/`PUT_IF_EXISTS`/CAS 仍在消除之前生效）、被消除的写跨重启不留痕迹、含批量 op 的 `Batch` 仍是一条记录且失败整批不落、四种形状都过得了 `Checkpoint` 与 `dump → restore` |
 | `tests/table_alter.rs` | **5** | §5.1「追加列」的五面：旧行全被拉宽到新宽度且新增的 `COL_INDEX` 列索引里每行都有一项（索引计数 `row_index.len()` 把唯一列隐含的索引也算进去）、五类拒绝（不存在/重名/已满 64 列/空名/`COL_UNIQUE`）逐条核 errno 且 `apply_seq` 不动（零日志）、**只占一条 WAL 记录**（从 payload 中间截断重开后仍是旧宽度、旧列一个不少）、`Checkpoint` 与 `dump → restore` 之后新列/旧数据/索引都在且接着能写、同一条 `Log::AddColumn` 手动 `apply` 两次与一次等价 |
 | `tests/auth.rs` | **8** | §4.4 在线协议上的版本/认证形状：未协商版本的连接一个数据 op 也拿不到（`workers=1/8` 各跑）、错版本被拒且可改回同代、客户端拒绝伪造错版本应答、错密钥被拒但不锁死 + 旧 MAC 重放不上 + 换对密钥能过、带密钥客户端拒绝降级、未配密钥服务端返回 `authed: false`、握手与数据 op 挤同批时应答保序 |
-| `tests/replication.rs` | **21** | §6.6 的十三件事（二十一条例，端到端那一件两档各一条；主是真进程，副本是测试里的 `Engine` + `Follower`，只有最后几件起真 `treedb-standby`）：主写逐条收敛（ino/属性/readdir 与主对齐）、**主被 `kill -9` 后副本仍答读且不退出**（`replica_errors` 抬、`connected` 落 true→false）、**gap 触发分块重装快照**（4 KiB 块下 ≥ 2 块，且副本落盘的 `state.snap` 与主的逐字节相同）、**副本拒写在引擎层**（六个形状不同的写真 op 全 `EROFS` 且零 logs、零水位推进，而 `ListViews`/`Stats`/`Checkpoint` 放行）、**lag 中途为正、追平归零**（2 KiB/轮喂不饱一批）、**副本重启靠自己的日志接上**（`resyncs == 0`，快照+尾巴那条恢复路径）、端到端两档事件循环同一份断言（`workers=1`/`2`：线上 `EROFS`、`Stats` 新字段过线、追平后读到主的新写）、启动参数三道门（缺 `--primary` / 自己拉自己 / `--fetch-bytes 0` 均退出码 2）、**开了认证的主只有握得上手的副本追得动**（对密钥逐条收敛、错密钥不收敛）；v0.4.0 新增四条 fencing：令牌只升不降/落盘/坏文件不当 0、副本侧四档闸门（含“权力优先于新旧”与它的反面）、**真链路上提权后拒旧主的批**（状态不回滚、仍在答读、`replica_errors` 抬）、`--promote` 离线动作（不开端口、两次 0→1→2、与 `--primary` 同时给退出码 2）；2026-11-22 新增 `the_fetch_block_ramps_while_catching_up_and_returns_to_cfg`（64 条/批播 8 192 个文件，`--fetch-bytes` 32 KiB 下块长峰值放大到 1 MiB、收敛后回落到 32 KiB）；同日把同一条规则铺到快照段：`the_snapshot_chunk_ramps_while_downloading_and_returns_to_cfg`（8 KiB 起、4 000 条批量播出 > 8 个块长的快照，下载途中块长涨过配置值且不超 4 MiB，轮数少于定长下的块数，装完落回 8 KiB）；同日再补三条快照换代：`a_snapshot_probe_reports_the_prefix_crc`（六个 offset 上 `prefix_crc == crc32(&raw[..n])`）、`a_snapshot_generation_change_keeps_the_downloaded_prefix`（改尾部节点的 `mode` 再 checkpoint：`snap_reused > 0`、`snap_restarts == 0`、两份快照逐字节相同）、`a_snapshot_generation_change_with_a_different_prefix_restarts`（新建文件：`snap_restarts == 1`，仍然收敛）；2026-11-25（P1）补上 `a_real_standby_promotion_fences_a_resurrected_primary`：真主 + 真副本都起 `treedb-standby` 进程，离线提升后旧主回魂发的 `WalBatch` 被高令牌副本拒收、副本继续答读（把 `promote_smoke.sh` 那条人工链锁进回归，§6.6「切主」） |
+| `tests/replication.rs` | **22** | §6.6 的十三件事（二十二条例，端到端那一件两档各一条；主是真进程，副本是测试里的 `Engine` + `Follower`，只有最后几件起真 `treedb-standby`）：主写逐条收敛（ino/属性/readdir 与主对齐）、**主被 `kill -9` 后副本仍答读且不退出**（`replica_errors` 抬、`connected` 落 true→false）、**gap 触发分块重装快照**（4 KiB 块下 ≥ 2 块，且副本落盘的 `state.snap` 与主的逐字节相同）、**副本拒写在引擎层**（六个形状不同的写真 op 全 `EROFS` 且零 logs、零水位推进，而 `ListViews`/`Stats`/`Checkpoint` 放行）、**lag 中途为正、追平归零**（2 KiB/轮喂不饱一批）、**副本重启靠自己的日志接上**（`resyncs == 0`，快照+尾巴那条恢复路径）、端到端两档事件循环同一份断言（`workers=1`/`2`：线上 `EROFS`、`Stats` 新字段过线、追平后读到主的新写）、启动参数三道门（缺 `--primary` / 自己拉自己 / `--fetch-bytes 0` 均退出码 2）、**开了认证的主只有握得上手的副本追得动**（对密钥逐条收敛、错密钥不收敛）；v0.4.0 新增四条 fencing：令牌只升不降/落盘/坏文件不当 0、副本侧四档闸门（含“权力优先于新旧”与它的反面）、**真链路上提权后拒旧主的批**（状态不回滚、仍在答读、`replica_errors` 抬）、`--promote` 离线动作（不开端口、两次 0→1→2、与 `--primary` 同时给退出码 2）；2026-11-22 新增 `the_fetch_block_ramps_while_catching_up_and_returns_to_cfg`（64 条/批播 8 192 个文件，`--fetch-bytes` 32 KiB 下块长峰值放大到 1 MiB、收敛后回落到 32 KiB）；同日把同一条规则铺到快照段：`the_snapshot_chunk_ramps_while_downloading_and_returns_to_cfg`（8 KiB 起、4 000 条批量播出 > 8 个块长的快照，下载途中块长涨过配置值且不超 4 MiB，轮数少于定长下的块数，装完落回 8 KiB）；同日再补三条快照换代：`a_snapshot_probe_reports_the_prefix_crc`（六个 offset 上 `prefix_crc == crc32(&raw[..n])`）、`a_snapshot_generation_change_keeps_the_downloaded_prefix`（改尾部节点的 `mode` 再 checkpoint：`snap_reused > 0`、`snap_restarts == 0`、两份快照逐字节相同）、`a_snapshot_generation_change_with_a_different_prefix_restarts`（新建文件：`snap_restarts == 1`，仍然收敛）；2026-11-25（P1）补上 `a_real_standby_promotion_fences_a_resurrected_primary`：真主 + 真副本都起 `treedb-standby` 进程，离线提升后旧主回魂发的 `WalBatch` 被高令牌副本拒收、副本继续答读（把 `promote_smoke.sh` 那条人工链锁进回归，§6.6「切主」） |
 | `tests/concurrency.rs` | 0（+7，整文件 feature 门控） | T1 之后整个文件在 `postgres-compat` 后面：无 PG 时跑「拨号失败不漏 live」（1 条，要 feature），其余 6 条 `#[ignore]` 需真实 PG。**它测的是共享池，不是引擎并发**（§7.8）|
 | `tests/scale_connections.rs` | 1（+1 ignored） | 1 000 连接 fd/RSS 断言每次跑；万级（`TREEDB_CONNS`，含 25 000）手动 |
 | `tests/scale_restore.rs` | 1（+1 ignored） | §8 第 2 条的规模档：10 万节点 + 2 万条尾巴走完「插入 → 同步 checkpoint → 冷/热两次恢复 → 再写尾巴 → 恢复」，钉节点数、`wal_bytes == 0`、随机名字 lookup 命中；百万到千万档（1M/3M/10M）`#[ignore]`，手动跑，打印耗时/内存供 §8 第 2 条引用 |

@@ -474,6 +474,27 @@ fn fixed_bytes<const N: usize>(r: &mut Rd) -> Result<[u8; N]> {
     Ok(a)
 }
 
+/// `Op` 的变体数。**文档里的那个数必须指向这里**：`docs.html` §1 的芯片与线协议行、
+/// `DESIGN.md` §4.2 的分组表、`README.md` 的模块表都写「46 个 op」，`tests/doc_numbers.rs`
+/// 把这三处与下面的常量逐一对账（自带注入自测），所以抬变体数时不再靠人记住有几个地方。
+///
+/// 抬 op 的人仍然要做两件事：在 `Op::tag` 里给它派一个不回收的空闲 tag，并在
+/// `tests/read_scaling.rs` 的语料里给它一条能走到真实分支的参数。语料的集合断言
+/// `tags_are_a_set`（tag 两两不同）与这里的 `OP_COUNT` 一起，才盖住「漏登记」和
+/// 「同一条写两遍盖住另一条」两种形状。
+pub const OP_COUNT: usize = 46;
+
+/// 三档划分：`is_readonly` / `is_control` 两个布尔恰好切出三块，且两两不交。
+/// 只读 15 / 真写 22 / 控制面 9。副本拒写的判据是 `!is_readonly() && !is_control()`，
+/// 所以「真写 + 控制面」= 31 是那一侧的数，它同样不许写死在文档里。
+pub const OP_READONLY: usize = 15;
+pub const OP_TRUE_WRITE: usize = 22;
+pub const OP_CONTROL: usize = 9;
+pub const OP_NOT_READONLY: usize = OP_TRUE_WRITE + OP_CONTROL;
+
+/// 三档必须穷举 `Op`：写漏一档不报错，只会在运行时把某条 op 分错池。
+const _: () = assert!(OP_READONLY + OP_TRUE_WRITE + OP_CONTROL == OP_COUNT);
+
 /// 一次请求。字段直接用二进制编码进帧；语义与 POSIX/FUSE 的元数据 op 一一对应。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -1661,6 +1682,10 @@ impl<'a> IntoIterator for &'a Names {
         Box::new(self.iter())
     }
 }
+
+/// `Reply` 的变体数。与 `OP_COUNT` 同一对账口径：`README.md` 的模块表写的是
+/// 「46 个 op / 25 个 Reply」，那两处数字由 `tests/doc_numbers.rs` 盯到这两个常量上。
+pub const REPLY_COUNT: usize = 25;
 
 /// 一次应答。`status=0` 成功；否则 `errno` 有效。
 #[derive(Debug, Clone, PartialEq, Eq)]

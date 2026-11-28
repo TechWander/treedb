@@ -19,8 +19,9 @@ mod common;
 
 use common::Server;
 use treedb::engine::model::{
-    errno, ColumnDef, Op, Reply, TableDef, COL_INDEX, COL_UNIQUE,
-    COND_NONE, NONCE_LEN, RENAME_NOREPLACE, ROW_PK, SNAP_CHUNK_MAX, WAL_FETCH_MAX, WAL_HINT_NONE,
+    errno, ColumnDef, Op, Reply, TableDef, COL_INDEX, COL_UNIQUE, COND_NONE, NONCE_LEN,
+    OP_CONTROL, OP_COUNT, OP_NOT_READONLY, OP_READONLY, OP_TRUE_WRITE, RENAME_NOREPLACE, ROW_PK,
+    SNAP_CHUNK_MAX, WAL_FETCH_MAX, WAL_HINT_NONE,
 };
 use treedb::engine::sha256::DIGEST_LEN;
 use treedb::engine::{Durability, Engine};
@@ -246,9 +247,16 @@ fn readonly_classification_matches_translate() {
         }
     }
     let cs_len = cs.len();
-    assert_eq!(cs_len, 46, "op 语料必须覆盖全部变体");
-    assert_eq!(ro, 15, "只读 op 数变了：分派表、这里和 DESIGN.md §4.2 分组表要一起改");
-    assert_eq!(wr, 31, "非只读 op 数变了：同上");
+    assert_eq!(
+        cs_len,
+        OP_COUNT,
+        "op 语料必须覆盖全部变体（这个数的唯一真相是 `engine::OP_COUNT`）"
+    );
+    assert_eq!(
+        ro, OP_READONLY,
+        "只读 op 数变了：分派表、`OP_READONLY` 和 DESIGN.md §4.2 分组表要一起改"
+    );
+    assert_eq!(wr, OP_NOT_READONLY, "非只读 op 数变了：同上");
 }
 
 /// 三档划分必须穷举且两两不交：只读 / 真写 / 控制面。
@@ -273,9 +281,12 @@ fn ops_partition_into_three_classes() {
     }
     assert_eq!(
         (ro, wr, ctl),
-        (15, 22, 9),
-        "三档的分布：只读 15 / 真写 22 / 控制面 9（Stats、Checkpoint、Shutdown、WalFetch、\
-         SnapFetch、VersionBegin、AuthBegin、AuthFinish、SecureBegin）"
+        (OP_READONLY, OP_TRUE_WRITE, OP_CONTROL),
+        "三档的分布：只读 {} / 真写 {} / 控制面 {}（Stats、Checkpoint、Shutdown、WalFetch、\
+         SnapFetch、VersionBegin、AuthBegin、AuthFinish、SecureBegin）",
+        OP_READONLY,
+        OP_TRUE_WRITE,
+        OP_CONTROL
     );
     // 语料覆盖全部变体，因此三档之和就是 op 总数。
     assert_eq!(ro + wr + ctl, cs.len());

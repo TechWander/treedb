@@ -18,8 +18,8 @@ cargo build --release                                   # 默认档：依赖只�
 ./target/release/treedb-cli  --addr 127.0.0.1:7777 table list          # 手活：非交互子命令
 ./target/release/treedb-cli  --addr 127.0.0.1:7777 shell                # 或者进 REPL，连接只给一次
 
-cargo test --release                                    # 默认档 327 passed / 0 failed / 4 ignored（引擎本体）
-cargo test --release --features postgres-compat        # 358 passed / 0 failed / 10 ignored（含 PG 过渡档）
+cargo test --release                                    # 默认档 332 passed / 0 failed / 4 ignored（引擎本体）
+cargo test --release --features postgres-compat        # 363 passed / 0 failed / 10 ignored（含 PG 过渡档）
 bash benches/throughput_matrix.sh 3 1 2 3 4 5           # 五轴复现，输出进 benches/results/
 bash benches/sync_ratio.sh 3                           # 写路径机制：一次 fsync 摊了多少写
 bash benches/single_conn.sh 3                          # 单连接对标 PG（$PIPE=32 走批量档、$CONNS/$WORKERS 走并发档）
@@ -407,7 +407,7 @@ DESIGN.md §7（含 §7.8 那次全五轴复跑）。
 
 | 路径 | 内容 |
 |------|------|
-| `src/engine/` | 线协议类型（`model.rs`，46 个 op / 25 个 Reply）、帧编码（`codec.rs`）、状态机（`mem.rs`）、应用与定序（`apply.rs`）、WAL/快照（`wal.rs`）、核心（`core.rs`）、WAL 归档与 PITR（`archive.rs`，§6.11）、离线 dump 容器（`dump.rs`，§6.9）、自写的 SHA-256/HMAC（`sha256.rs`，§4.4） |
+| `src/engine/` | 线协议类型（`model.rs`，46 个 op / 25 个 Reply，条数是常量 `OP_COUNT` / `REPLY_COUNT`）、帧编码（`codec.rs`）、状态机（`mem.rs`）、应用与定序（`apply.rs`）、WAL/快照（`wal.rs`）、核心（`core.rs`）、WAL 归档与 PITR（`archive.rs`，§6.11）、离线 dump 容器（`dump.rs`，§6.9）、自写的 SHA-256/HMAC（`sha256.rs`，§4.4） |
 | `src/net/` | 单线程事件循环（`server.rs`）、多前端 worker + 唯一提交线程（`multi.rs`）、跨线程信箱（`mail.rs`）、接入认证闸门（`auth.rs`，§4.4）、记录层与自写 AEAD 原语（`record.rs` / `chacha20poly1305.rs`，§4.5）、副本跟踪器（`replicate.rs`）、阻塞客户端（`client.rs`） |
 | `src/{pool,store,persist,schema,probe}.rs` | `postgres-compat` 过渡档 |
 | `src/bin/` | `treedb-server` / `treedb-bench` / `treedb-pgbench`（对照工具）/ `treedb-micro`（纯计算 + 分配计数）/ `treedb-migrate`（快照升级）/ `treedb-standby`（只读副本 + `--promote`）/ `treedb-dump` + `treedb-load`（离线逻辑导出与重建）/ `treedb-backup`（在线一致快照）/ `treedb-pitr`（按 seq 恢复到新目录）/ `treedb-cli`（人工操作：子命令 + REPL，实现在 `src/cli/`）/ `treedb-demo` |

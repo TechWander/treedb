@@ -315,7 +315,7 @@
 <thead><tr><th>层</th><th>实现</th><th>关键位置</th></tr></thead>
 <tbody>
 <tr><td>前端</td><td>单进程 epoll；<code>--workers N</code> 时 N 条线程各自 <code>accept</code>（<code>SO_REUSEPORT</code>）、各自收发；只读 op 就地并行算</td><td><code>src/net/multi.rs</code>、<code>src/net/server.rs</code></td></tr>
-<tr><td>线协议</td><td>自定义二进制帧，<code>PROTOCOL_VERSION = 9</code>（常量在 <code>src/engine/mod.rs</code>）；46 个 op，两个布尔判据切成 15 只读 / 22 真写 / 9 控制面三档 —— 这三个数是断言而不是散文：<code>tests/read_scaling.rs::ops_partition_into_three_classes</code> 逐条数过，同文件的语料必须覆盖全部变体</td><td><code>src/engine/model.rs</code>、<code>src/net/codec.rs</code></td></tr>
+<tr><td>线协议</td><td>自定义二进制帧，<code>PROTOCOL_VERSION = 9</code>（常量在 <code>src/engine/mod.rs</code>）；46 个 op（<code>OP_COUNT</code>），两个布尔判据切成 15 只读 / 22 真写 / 9 控制面三档（<code>OP_READONLY</code> / <code>OP_TRUE_WRITE</code> / <code>OP_CONTROL</code>）—— 这三个数是断言而不是散文：<code>tests/read_scaling.rs::ops_partition_into_three_classes</code> 逐条数过，同文件的语料必须覆盖全部变体，而文档里的每个数由 <code>tests/doc_numbers.rs</code> 钉回常量（自带注入自测）</td><td><code>src/engine/model.rs</code>、<code>src/net/codec.rs</code></td></tr>
 <tr><td>状态机</td><td>全内存；<code>Engine.state: Arc&lt;RwLock&lt;State&gt;&gt;</code>，worker 走读锁，唯一提交线程持 <code>&amp;mut Engine</code></td><td><code>src/engine/core.rs</code>、<code>src/engine/mem.rs</code></td></tr>
 <tr><td>写路径</td><td>CRC32 WAL + 组提交：一轮里所有连接 staged 的写打成一个 <code>WalBatch</code>，只做一次 <code>fsync</code></td><td><code>Engine::commit_batch</code></td></tr>
 <tr><td>checkpoint</td><td>快照 + 16 字节自校验尾巴（crc + seq + magic）；同步档 <code>wal.reset()</code>，自动档 <code>truncate_before</code></td><td><code>src/engine/snap.rs</code>、<code>src/engine/core.rs</code></td></tr>
