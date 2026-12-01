@@ -61,7 +61,7 @@ use crate::error::{Error, Result};
 use crate::net::mail::Mail;
 use crate::net::replicate::Follower;
 use crate::net::server::{
-    close, epoll_create, epoll_set, flush_dirty, last_os, open_engine, tune_conn, Conn, Report,
+    close, epoll_set, flush_dirty, last_os, open_engine, tune_conn, Conn, Epoll, Report,
     ServerConfig, Slot, Staged, MAX_BACKLOG, MAX_EVENTS, READ_CHUNK,
 };
 use std::collections::{HashMap, VecDeque};
@@ -288,7 +288,8 @@ fn worker_loop(
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     let lfd = listener.as_raw_fd();
-    let ep = epoll_create()?;
+    let epoll = Epoll::new()?;
+    let ep = epoll.fd();
     epoll_set(ep, lfd, false)?;
     let wfd = m_out.fd();
     epoll_set(ep, wfd, false)?;
@@ -648,7 +649,7 @@ fn worker_loop(
         by_id.remove(&closed);
         cnt.live.fetch_sub(1, Ordering::Relaxed);
     }
-    unsafe { libc::close(ep) };
+    // `ep` 由 `epoll` 在函数返回时关掉（见 `Epoll`）。
     Ok(())
 }
 
@@ -1174,7 +1175,8 @@ fn committer(
     cnt: &Arc<Counters>,
     live_out: &AtomicUsize,
 ) -> Result<Report> {
-    let ep = epoll_create()?;
+    let epoll = Epoll::new()?;
+    let ep = epoll.fd();
     for m in ins.iter() {
         epoll_set(ep, m.fd(), false)?;
     }
@@ -1216,7 +1218,6 @@ fn committer(
             if e.contains("Interrupted") {
                 continue;
             }
-            unsafe { libc::close(ep) };
             return Err(Error::Io(format!("epoll_wait: {e}")));
         }
         rep.rounds += 1;
@@ -1343,7 +1344,7 @@ fn committer(
     rep.replica_resyncs = s.replica_resyncs;
     rep.replica_errors = s.replica_errors;
     live_out.store(cnt.live.load(Ordering::Relaxed), Ordering::Relaxed);
-    unsafe { libc::close(ep) };
+    // `ep` 由 `epoll` 在函数返回时关掉（见 `Epoll`）。
     shutdown?;
     Ok(rep)
 }

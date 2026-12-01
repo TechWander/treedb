@@ -584,6 +584,28 @@ pub(crate) fn epoll_create() -> Result<i32> {
     Ok(ep)
 }
 
+/// [`epoll_create`] 的 RAII 兜底：把裸号码交还给 `OwnedFd`。
+///
+/// 三条事件循环（本文件的 [`serve_single`]、`multi` 的 worker 与 committer）里的 `ep`
+/// 都是个裸号码，而它们各自有多条**绕过末尾那句 `close(ep)`** 的提前退出：注册那几步的
+/// `?`、`Flusher::spawn(...)?`，以及循环体里每一个 `?`。漏一次就是每次带错误重启的循环
+/// 永久少一只 fd——而 epoll fd 耗尽时最先炸的是下一次 `epoll_create1`，症状出现在离病因
+/// 很远的地方。有了这一层，出口就不需要再记住这件事。
+pub(crate) struct Epoll(std::os::fd::OwnedFd);
+
+impl Epoll {
+    pub(crate) fn new() -> Result<Self> {
+        let fd = epoll_create()?;
+        // SAFETY: 这个号码刚由 `epoll_create1` 返回，本 `OwnedFd` 是它的唯一持有者。
+        Ok(Self(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }))
+    }
+
+    /// 递给 `epoll_wait`/`epoll_ctl` 的号码。所有权仍在 `self`，所以调用方不得去关它。
+    pub(crate) fn fd(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+}
+
 /// 设置某个 fd 感兴趣的事件。首次 ADD、之后 MOD，统一先试 ADD。
 ///
 /// **只给真正的「第一次注册」用**（监听 fd、accept 新连接、eventfd）：那条路径上
@@ -718,7 +740,8 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
     }
     listener.set_nonblocking(true)?;
     let lfd = listener.as_raw_fd();
-    let ep = epoll_create()?;
+    let epoll = Epoll::new()?;
+    let ep = epoll.fd();
     epoll_set(ep, lfd, false)?;
 
     let mut conns: HashMap<i32, Conn> = HashMap::new();
@@ -1038,7 +1061,7 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
     for fd in fds {
         close_conn(&mut conns, ep, fd, live);
     }
-    unsafe { libc::close(ep) };
+    // `ep` 由 `epoll` 在函数返回时关掉（见 [`Epoll`]）。
     shutdown?;
     Ok(rep)
 }
@@ -1145,4 +1168,44 @@ pub(crate) fn close(conns: &mut HashMap<i32, Conn>, _ep: i32, fd: i32) -> Option
     let id = c.id;
     drop(c);
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一只 fd 背后面那个对象的身份（`(st_dev, st_ino)`）。epoll 实例在 epollfs 里是可
+    /// stat 的，号码关掉后 `fstat` 直接失败。
+    fn identity(fd: i32) -> Option<(u64, u64)> {
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            Some((st.st_dev, st.st_ino))
+        } else {
+            None
+        }
+    }
+
+    /// [`Epoll`] 必须在 drop 时关掉它取到的那只 fd。
+    ///
+    /// 三条事件循环的提前退出全靠这一层兜着（见类型注释）。判据用「号码背后的身份还是
+    /// 不是原来那只」而不是「号码空不空」：本文件其余用例并行跑时，刚释放的号会在几微秒
+    /// 里被别的测试按最小空闲占走，`fcntl(F_GETFD)` 于是假绿；换成身份比对后，号码被复用
+    /// 成别的对象只会让 `fstat` 给出另一个身份，不会假报成「仍是我们那只」。
+    #[test]
+    fn the_epoll_guard_closes_the_fd_it_took() {
+        let g = Epoll::new().expect("epoll_create1");
+        let ep = g.fd();
+        let id = identity(ep).expect("the guard's fd must be open while the guard lives");
+        // 而且它真是只 epoll fd：等 0 ms 只会返回事件数，报 EBADF 就说明号码不对。
+        let mut ev = unsafe { std::mem::zeroed::<libc::epoll_event>() };
+        let n = unsafe { libc::epoll_wait(ep, &mut ev, 1, 0) };
+        assert!(n >= 0, "fd {ep} is not an epoll instance: {}", last_os());
+
+        drop(g);
+        assert_ne!(
+            identity(ep),
+            Some(id),
+            "the epoll fd outlived its guard: a loop that exits early loses one fd"
+        );
+    }
 }
