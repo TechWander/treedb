@@ -89,6 +89,22 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 封口：把刚写好的临时文件真正刷上盘 → 换名成最终对象 → 同步目录项。
+///
+/// 三步任一失败都必须报错，而且不能留下「换名了却没落盘」的成品。本模块第一条
+/// 约定就是「归档失败 → checkpoint 失败」，而 checkpoint 紧接着就要抹掉源 WAL ——
+/// 吞掉这一步的 fsync 等于报告一份只活在页缓存里的归档：断电后 PITR 来取锚点，
+/// 拿到的是一段截断的字节（或者什么都没有），而源日志已经在另一头被抹平了。
+fn seal(tmp: &Path, dst: &Path, dir: &Path) -> Result<()> {
+    let f = File::open(tmp)
+        .map_err(|e| Error::Io(format!("reopen {} to fsync: {e}", tmp.display())))?;
+    f.sync_all()
+        .map_err(|e| Error::Io(format!("fsync {}: {e}", tmp.display())))?;
+    drop(f);
+    std::fs::rename(tmp, dst)?;
+    sync_dir(dir)
+}
+
 /// 读一份快照尾巴上的水位。只读最后 16 字节，不校验正文 crc ——
 /// 调用方要么紧接着会完整校验（PITR 的 [`load_snapshot`]），要么只是
 /// 想确认「这份快照确实是 `from` 那一刻的」。[`State::snapshot_split`]
@@ -213,8 +229,11 @@ impl Archive {
                 copied.records
             )));
         }
-        std::fs::rename(&tmp, &seg)?;
-        sync_dir(&self.dir)?;
+        // 段在前：先封口再动快照，段是不可再生的那一份。
+        if let Err(e) = seal(&tmp, &seg, &self.dir) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         if snap.exists() {
             let seq = snapshot_seq(snap)?;
             if seq != from {
@@ -230,11 +249,13 @@ impl Archive {
             let tmp = self.dir.join(format!("{dst_name}.tmp"));
             std::fs::copy(snap, &tmp)?;
             // 拷贝是纯字节搬运：长度与内容先落定再换名，理由同 `write_snapshot`。
-            if let Ok(f) = File::open(&tmp) {
-                let _ = f.sync_all();
+            // 这里不能像旧实现那样 `if let Ok(f) = ... { let _ = f.sync_all(); }`：
+            // 那两个 `let _` 恰好吞掉了本函数唯一会告诉我们「这份快照没上盘」的
+            // 错误，随后 rename 照做、`record` 照回 Ok，checkpoint 照抹源日志。
+            if let Err(e) = seal(&tmp, &dst, &self.dir) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
-            std::fs::rename(&tmp, &dst)?;
-            sync_dir(&self.dir)?;
         }
         Ok(copied)
     }
@@ -439,4 +460,43 @@ pub fn pitr_restore(plan: PitrPlan, out: &Path) -> Result<PathBuf> {
     let _lock = open_restore_target(out)?;
     write_snapshot(out, &plan.state, plan.to_seq)?;
     Ok(out.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 封口的失败分支：拿不到字节（这里用权限注入 EACCES）就必须报错，而且
+    /// **不能留下换名后的成品**。修复前 `record` 对快照那一步是
+    /// `if let Ok(f) = File::open(&tmp) { let _ = f.sync_all(); }` —— open 与
+    /// fsync 的错误一起被丢进 `let _`，然后照 rename、照报「归档完成」。
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_fsynced_never_becomes_an_archive_object() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("wal-00000000000000000000-00000000000000000003.wal.tmp");
+        let dst = dir.path().join("wal-00000000000000000000-00000000000000000003.wal");
+        std::fs::write(&tmp, b"frames").unwrap();
+        if std::env::var("USER").as_deref() == Ok("root") {
+            return; // root 无视权限位，注入不了 EACCES；断言的价值在失败分支本身
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = seal(&tmp, &dst, dir.path()).expect_err("打不开的文件不算封好口");
+        assert!(e.to_string().contains("fsync"), "{e}");
+        assert!(!dst.exists(), "封口失败却留下最终对象 = 报了一份假的归档");
+    }
+
+    /// 成功路径不能因为上面的加固而反过来变脆：三步全成时成品必须在，临时文件
+    /// 必须不在（否则归档目录里会积一堆 `.tmp`，`snapshots()` 认不得它们）。
+    #[test]
+    fn a_sealed_file_is_the_renamed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("snap-00000000000000000000.snap.tmp");
+        let dst = dir.path().join("snap-00000000000000000000.snap");
+        std::fs::write(&tmp, b"state bytes").unwrap();
+        seal(&tmp, &dst, dir.path()).expect("a writable tmp seals");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"state bytes");
+        assert!(!tmp.exists(), "rename 后临时文件不该还在");
+    }
 }
