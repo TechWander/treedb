@@ -333,6 +333,9 @@ fn fetch_snapshot(
 /// 「第一次 `WalFetch` 那一刻主已 fsync 的最大 seq」，RPO 含义也清楚了。
 ///
 /// 主在这一轮里又做了 checkpoint（把还没拉的段截进快照）会回 [`Fail::Retry`]。
+///
+/// 固定下来的上界不只是「什么时候收口」，也是「最后一批留多少」：那一批常常横跨
+/// 切面，多出来的记录归下一次备份（见 [`keep_within`]）。
 fn catch_up(
     client: &mut Client,
     state: &mut State,
@@ -384,14 +387,22 @@ fn catch_up(
                         "wal fetch answered base_seq {base_seq} for want_seq {want}"
                     )));
                 }
-                for (i, p) in records.iter().enumerate() {
+                // 上界在这里生效，而不是到 `last >= stop_at` 那一行才生效：最后一批
+                // 经常正好横跨切面（`stop_at` 落在批中间），那批里比 `stop_at` 更新
+                // 的记录属于下一次备份。旧实现整批 apply 完才收口，于是重放出的状态
+                // 与报告出的切面 seq 一起越过声明的时间点——上面那段「RPO 含义也清楚
+                // 了」的说法就成了一句好看的注释。
+                let keep = keep_within(stop_at, base_seq, records.len());
+                for (i, p) in records.iter().take(keep).enumerate() {
                     let at = base_seq + i as u64;
                     let log = Log::decode(&mut Rd::new(p))
                         .map_err(|e| Fail::Fatal(format!("record at seq {at}: {e}")))?;
                     state.apply(&log);
                 }
-                last = base_seq + records.len() as u64 - 1;
+                last = base_seq + keep as u64 - 1;
                 want = last + 1;
+                // `keep` 小于批长时 `last == stop_at`，下面立刻 return，所以
+                // `hint = next_off` 那个「指到整批末尾」的值不会被人拿到。
                 hint = next_off;
                 if last >= stop_at {
                     return Ok(last - from);
@@ -409,5 +420,48 @@ fn catch_up(
                 )))
             }
         }
+    }
+}
+
+/// 一批记录里有多少条属于切面以内（`<= stop_at`）。
+///
+/// 单独抽出来是因为这是纯算术：真正会错的就是这里的上界取法，而它在一个需要真
+/// 服务端、还需要把 WAL 撑到 `WAL_FETCH_MAX`（4 MiB）才会跳出来的循环里。进循环
+/// 时 `base_seq == want <= stop_at` 恒成立（一旦 `last == stop_at` 就返回了），
+/// 所以结果至少是 1；saturating 只是不让将来重排代码时变成一个下溢的 panic。
+fn keep_within(stop_at: u64, base_seq: u64, n: usize) -> usize {
+    if stop_at < base_seq {
+        return 0;
+    }
+    // 先减后加 + saturating：`stop_at + 1` 这一手在 `stop_at == u64::MAX` 上会
+    // 溢出，而算出来的值只会拿去 `.min(n)`，饱和完全不损精度。
+    (stop_at - base_seq).saturating_add(1).min(n as u64) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_within;
+
+    /// 切面落在批中间：多出来的那一截必须剁掉，不能进状态。
+    #[test]
+    fn a_batch_spanning_the_cut_is_truncated_to_it() {
+        // stop_at = 10，批从 8 开始给了 6 条（8..=13）：只有 8、9、10 三条属该批。
+        assert_eq!(keep_within(10, 8, 6), 3);
+    }
+
+    /// 批正好顶到切面：全数保留，不丢尾巴。
+    #[test]
+    fn a_batch_ending_on_the_cut_is_kept_whole() {
+        assert_eq!(keep_within(13, 8, 6), 6);
+        assert_eq!(keep_within(20, 8, 6), 6); // 批完全在切面以内
+    }
+
+    /// 两个不靠天吃饭的边界：`base_seq > stop_at` 在调用点不可达（空批先 return），
+    /// 但算术不能翻过去变成一个巨大的 seq；而 `stop_at == u64::MAX` 也不准溢出
+    /// panic——本批有多少条就留多少条。
+    #[test]
+    fn the_arithmetic_never_wraps_around() {
+        assert_eq!(keep_within(7, 8, 4), 0, "上界在批开头之前 → 一条不留，不回绕");
+        assert_eq!(keep_within(u64::MAX, 0, 4), 4, "u64::MAX 不该触发溢出 panic");
     }
 }
