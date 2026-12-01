@@ -501,6 +501,76 @@ fn rename_moves_and_overwrites() {
 }
 
 #[test]
+fn rename_over_an_existing_dir_fixes_the_parents_nlink() {
+    // 被覆盖的那个空目录整行要被 DelNode 删掉，它的父目录（= new_parent，目标
+    // dentry 就长在那里）因此少一个子目录。旧实现只记了「搬入 +1 / 搬出 -1」
+    // 那一票，两种形状全部错：跨父目录覆盖时新父虚高 1，同目录内覆盖时父目录
+    // 根本不动。nlink 是目录「子目录数」的唯一口径，错一格就永远错下去。
+    let d = Dir::new("rename-over-dir");
+    let mut e = d.open();
+    let v = mk_view(&mut e, "v");
+    let m = mk_dir(&mut e, v, 1, "m");
+    let dst = mk_dir(&mut e, v, 1, "dst");
+    let t = mk_dir(&mut e, v, dst.ino, "t");
+    assert_eq!(
+        (getattr(&mut e, v, 1).nlink, getattr(&mut e, v, dst.ino).nlink),
+        (4, 3),
+        "根 = 2 + m/dst，dst = 2 + t"
+    );
+
+    // 跨父目录盖掉一个空目录：dst 同时收到 m（+1）与失去 t（-1）→ 净额 0。
+    ok(
+        &mut e,
+        &Op::Rename {
+            view: v,
+            old_parent: 1,
+            old_name: b"m".to_vec(),
+            new_parent: dst.ino,
+            new_name: b"t".to_vec(),
+            flags: 0,
+        },
+    );
+    assert_eq!(
+        err_code(&mut e, &Op::Getattr { view: v, ino: t.ino }),
+        errno::ENOENT,
+        "被覆盖的空目录整行消失"
+    );
+    assert_eq!(
+        node(ok(&mut e, &Op::Lookup { view: v, parent: dst.ino, name: b"t".to_vec() })).ino,
+        m.ino,
+        "盖上去的是源 inode，不是新开的"
+    );
+    assert_eq!(getattr(&mut e, v, 1).nlink, 3, "根少了一个子目录");
+    assert_eq!(
+        getattr(&mut e, v, dst.ino).nlink,
+        3,
+        "一进一出抵平；旧实现只加了 +1 那一票 → 虚高成 4"
+    );
+
+    // 同目录内用一个空目录盖掉另一个：父目录要少一格（两个子目录变成一个）。
+    mk_dir(&mut e, v, dst.ino, "x");
+    let y = mk_dir(&mut e, v, dst.ino, "y");
+    assert_eq!(getattr(&mut e, v, dst.ino).nlink, 5, "3 + x + y");
+    ok(
+        &mut e,
+        &Op::Rename {
+            view: v,
+            old_parent: dst.ino,
+            old_name: b"x".to_vec(),
+            new_parent: dst.ino,
+            new_name: b"y".to_vec(),
+            flags: 0,
+        },
+    );
+    assert_eq!(err_code(&mut e, &Op::Getattr { view: v, ino: y.ino }), errno::ENOENT);
+    assert_eq!(
+        getattr(&mut e, v, dst.ino).nlink,
+        4,
+        "盖掉一个子目录就该少一格：旧实现这里根本没动"
+    );
+}
+
+#[test]
 fn unlink_and_rename_report_the_last_holder_key() {
     // GC 线索必须由引擎在同一个 op 里给出。grovefs 侧 unlink 的返回值直接驱动
     // `backend.remove(key)`：若改成客户端 Unlink 之后再 RefLookup 一次判断「还有

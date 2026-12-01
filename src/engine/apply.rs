@@ -1066,6 +1066,9 @@ pub fn translate(s: &State, now: i64, op: &Op) -> (Vec<Log>, Reply) {
             let mut book = RefBook::default();
             // 被覆盖目标的内容键：只有它失去最后一个持有者时才需要带回给 GC。
             let mut over: DataRef = Vec::new();
+            // 被覆盖目标若是个目录，它的父目录也要少一个子目录 —— 记下来，末尾
+            // 与搬入/搬出的那一票一起结算。
+            let mut over_dir_parent: Option<u64> = None;
             if let Some(t) = s.dentry(*view, *new_parent, new_name) {
                 let tino = t.ino;
                 if noreplace {
@@ -1097,6 +1100,9 @@ pub fn translate(s: &State, now: i64, op: &Op) -> (Vec<Log>, Reply) {
                 // 目录无双链接（`Op::Link` 拒目录），它的 nlink 是「. + 子目录数」；
                 // 非目录则看 nlink：多链接 inode 被覆盖时只减一票。
                 if t.kind == Kind::Dir || t.nlink <= 1 {
+                    if t.kind == Kind::Dir {
+                        over_dir_parent = Some(t.parent);
+                    }
                     logs.push(Log::DelNode {
                         view: *view,
                         ino: tino,
@@ -1136,19 +1142,33 @@ pub fn translate(s: &State, now: i64, op: &Op) -> (Vec<Log>, Reply) {
                 },
             ]);
             if node.kind == Kind::Dir {
+                // 一次 rename 最多动到三个目录的 nlink：搬走的父 -1、收到的父 +1、
+                // 被覆盖空目录的父 -1（那个子目录整行已经被 DelNode 删掉了）。
+                // 三者可以重合（同目录内改名、或覆盖同一目录里的兄弟），所以先累
+                // 加净额再落行：分三段直写会互相覆盖，而旧实现连被覆盖那一票都没
+                // 记——目标父目录的 nlink 从此虚高一格，拿它算子目录数就永远多一个。
+                let mut deltas: BTreeMap<u64, i32> = BTreeMap::new();
                 if *old_parent != *new_parent {
-                    for p in [*old_parent, *new_parent] {
-                        if let Some(mut d) = node_of(s, *view, p) {
-                            d.nlink = if p == *old_parent {
-                                d.nlink.saturating_sub(1)
-                            } else {
-                                d.nlink + 1
-                            };
-                            logs.push(Log::PutNode {
-                                view: *view,
-                                node: d,
-                            });
-                        }
+                    *deltas.entry(*old_parent).or_default() -= 1;
+                    *deltas.entry(*new_parent).or_default() += 1;
+                }
+                if let Some(p) = over_dir_parent {
+                    *deltas.entry(p).or_default() -= 1;
+                }
+                for (p, delta) in deltas {
+                    if delta == 0 {
+                        continue; // 净额为零：同一次 rename 进出抵平，不写行
+                    }
+                    if let Some(mut d) = node_of(s, *view, p) {
+                        d.nlink = if delta < 0 {
+                            d.nlink.saturating_sub(delta.unsigned_abs())
+                        } else {
+                            d.nlink + delta as u32
+                        };
+                        logs.push(Log::PutNode {
+                            view: *view,
+                            node: d,
+                        });
                     }
                 }
             }
