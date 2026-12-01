@@ -1095,6 +1095,27 @@ impl Pending {
     }
 }
 
+/// 把当前攒下的应答登记进 `Pending`，并把 forwarded 计数一并累计。
+///
+/// 批次结束与控制边界都走这里：`Entry::Staged(k)` 的下标指的是
+/// [`Pending::staged`]，而 [`Pending::stage`] 用 `mem::take` 把那只 vec 整个搬进
+/// `Flight`。一段应答还攥在调用方的局部变量里时就去排空，等于把它们留在一个
+/// 已经被搬走的数组上 —— 轻则这条写的 ack 永远不发（客户端挂在 FIFO 上），重则
+/// 下一批交付时按下标取到别人的帧或直接越界 panic 打挂提交线程。
+fn register(
+    entries: &mut Vec<Entry>,
+    pend: &mut Pending,
+    wi: usize,
+    conn: u64,
+    cnt: &Counters,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    cnt.forwarded.fetch_add(entries.len() as u64, Ordering::Relaxed);
+    pend.batches.push((wi, conn, std::mem::take(entries)));
+}
+
 /// 处理一条转发出的批次。`wi` 是它的来路，答案原路送回。
 fn accept_batch(
     fwd: Forwarded,
@@ -1110,8 +1131,11 @@ fn accept_batch(
     let mut entries = Vec::with_capacity(fwd.ops.len());
     for op in &fwd.ops {
         // checkpoint / shutdown 会动 WAL，必须先把已经 stage 的写落盘，
-        // 否则快照水位会跑到磁盘前面。
-        if matches!(op, Op::Checkpoint | Op::Shutdown) {
+        // 否则快照水位会跑到磁盘前面。排空之前先登记本段应答，让它跟自己所
+        // 指的 staged 日志同批交付（见 [`register`]）。
+        let control = matches!(op, Op::Checkpoint | Op::Shutdown);
+        if control {
+            register(&mut entries, pend, wi, fwd.conn, cnt);
             pend.drain_all(engine, outs, fl)?;
         }
         let (logs, reply) = engine.exec(op);
@@ -1122,15 +1146,19 @@ fn accept_batch(
             pend.staged.push(Staged { logs, frame });
             entries.push(Entry::Staged(pend.staged.len() - 1));
         }
+        // 显式 Checkpoint 与自动档收口一样会把 WAL 换成新 inode（`Wal::reset`），
+        // 所以 flusher 必须跟着换 fd —— 否则后续 fsync 全刷在已被 rename 走的旧
+        // inode 上，新记录永不落盘而 ack 照发。上面已排空在飞，这里换 fd 不会
+        // 跨过一只旧 fsync。`Op::Shutdown` 不进收口（`exec` 只回 Ok），不需换。
+        if matches!(op, Op::Checkpoint) {
+            fl.retarget(engine.wal_sync_fd()?);
+        }
         if matches!(op, Op::Shutdown) {
             shutdown = true;
             flag.store(true, Ordering::Relaxed);
         }
     }
-    if !entries.is_empty() {
-        cnt.forwarded.fetch_add(entries.len() as u64, Ordering::Relaxed);
-        pend.batches.push((wi, fwd.conn, entries));
-    }
+    register(&mut entries, pend, wi, fwd.conn, cnt);
     Ok(shutdown)
 }
 

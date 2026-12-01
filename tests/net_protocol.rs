@@ -787,3 +787,124 @@ fn generic_table_and_readdir_plus_over_tcp() {
     assert_eq!(plus.2[0], b"n000".to_vec());
     let _ = srv.graceful_shutdown();
 }
+
+/// 显式 `Checkpoint` 夹在一批写的中间（多 worker + `--flush-pipeline`）。
+///
+/// 控制边界要把已经 stage 的写排空，而本段应答的 `Entry::Staged` 下标正指着
+/// 那只被 `mem::take` 搬走的 `Pending::staged`。旧实现少登记了这一段，后果分两种：
+/// 那条 `Create` 的 ack 随 staged 一起被搬走、永远不发（`pipeline` 收不满帧，
+/// 这里有超时兜底所以直接报错而不是挂死），或者下一批交付时按老下标取到别人的
+/// 帧。两种都在这片断言里现形：帧数齐、每帧与它自己的 op 对号。
+///
+/// 另一半要说清楚没被这片断言钉住：Checkpoint 把 WAL 换成新 inode 后，flusher
+/// 若不同步换 fd，症状是「新记录不落盘而 ack 照发」。这在用户态判不了 —— Linux
+/// 页缓存让缺 fsync 的写在 SIGKILL 之后依旧读得回来，只有掉电或 drop_caches
+/// 才暴露。那一半靠 `accept_batch` 与自动档收口走同一条 `drain_all → retarget`
+/// 口径保证（两处相邻的注释互为对照），不拿"重启后还在"这种假绿当证据。
+#[test]
+fn explicit_checkpoint_midbatch_delivers_every_ack_in_order() {
+    let srv = Server::start_extra("group", 8, &["--flush-pipeline"]);
+    // 不用 srv.client()：那把超时设成 0（无限等），而这里要验的正是「少回一帧」，
+    // 无限等会把套件挂住而不是报红。
+    let mut c = Client::connect_auth(&srv.addr, 8000, srv.auth_key()).expect("connect");
+    let v = mk_view(&mut c, "midbatch");
+
+    for round in 0..4u32 {
+        let mut ops: Vec<Op> = Vec::new();
+        for i in 0..8u32 {
+            ops.push(Op::Create {
+                view: v,
+                parent: 1,
+                name: format!("r{round}n{i}").into_bytes(),
+                mode: 0o644,
+                uid: 1000,
+                gid: 1000,
+            });
+            // 边界放在批中间而不是末尾：末尾那种切不出「staged 已被搬走」的形态。
+            if i == 3 || i == 6 {
+                ops.push(Op::Checkpoint);
+            }
+        }
+        let reps = match c.pipeline(&ops) {
+            Ok(r) => r,
+            Err(e) => panic!("round {round} pipeline: {e}"),
+        };
+        assert_eq!(reps.len(), ops.len(), "round {round}: 每个 op 都要有一帧");
+
+        let mut ci = 0u32;
+        for (idx, r) in reps.into_iter().enumerate() {
+            if matches!(ops[idx], Op::Checkpoint) {
+                assert!(
+                    matches!(r, Reply::Ok),
+                    "round {round} 第 {idx} 帧应是 Checkpoint 的 Ok, 实为 {r:?}"
+                );
+                continue;
+            }
+            let want = format!("r{round}n{ci}").into_bytes();
+            match r {
+                Reply::Node(n) => assert_eq!(
+                    n.name, want,
+                    "round {round} 第 {idx} 帧与请求错配（下标串到别批去了）"
+                ),
+                other => panic!("round {round} 第 {idx} 帧: 期望 Node, 得到 {other:?}"),
+            }
+            ci += 1;
+        }
+        assert_eq!(ci, 8, "round {round}: 每轮 8 条 Create");
+    }
+
+    // 状态侧收口：32 条都真在树里，一条不多一条不少。
+    let mut got = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        match ok(&mut c, &Op::ReadDir { view: v, parent: 1, offset, limit: 200 }) {
+            Reply::Dirents { names: ns, next, end, .. } => {
+                got.extend(ns.into_iter().map(|n| n.to_vec()));
+                if end {
+                    break;
+                }
+                offset = next;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got.len(), 32, "批中间收口把状态弄丢了：{got:?}");
+    for round in 0..4u32 {
+        for i in 0..8u32 {
+            let want = format!("r{round}n{i}").into_bytes();
+            assert!(got.contains(&want), "漏了 {}: {got:?}", String::from_utf8_lossy(&want));
+        }
+    }
+
+    // 换过 inode 之后接着写：还能 append、能 ack、新连接读得回，才算收口没把
+    // 提交链打断。
+    let before = match ok(&mut c, &Op::Stats) {
+        Reply::Stats(s) => s,
+        other => panic!("{other:?}"),
+    };
+    create(&mut c, v, "after-the-boundaries");
+    ok(&mut c, &Op::Checkpoint);
+
+    let mut c2 = Client::connect_auth(&srv.addr, 8000, srv.auth_key()).expect("reconnect");
+    let s2 = match ok(&mut c2, &Op::Stats) {
+        Reply::Stats(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        s2.seq > before.seq,
+        "收口后继续写必须推进 seq: {} → {}",
+        before.seq,
+        s2.seq
+    );
+    assert!(
+        s2.checkpoints >= before.checkpoints + 1,
+        "最后一次显式 Checkpoint 没计数：{} → {}",
+        before.checkpoints,
+        s2.checkpoints
+    );
+    match ok(&mut c2, &Op::Lookup { view: v, parent: 1, name: "after-the-boundaries".into() }) {
+        Reply::Node(n) => assert_eq!(n.name, b"after-the-boundaries".to_vec()),
+        other => panic!("收口后新写的条目读不回来：{other:?}"),
+    }
+    let _ = srv.graceful_shutdown();
+}
