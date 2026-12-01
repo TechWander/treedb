@@ -68,6 +68,8 @@ pub struct KeyStore {
     pg_reachable: Arc<AtomicBool>,
     /// 允许 fallback（PG 挂时读本地）？默认 true，可通过 config 关掉。
     fallback_enabled: bool,
+    /// 镜像是否还可信。为 false 时一律不走 fallback（见 [`Self::mirror_write`]）。
+    mirror_trust: AtomicBool,
 }
 
 impl KeyStore {
@@ -83,6 +85,7 @@ impl KeyStore {
             mirror,
             pg_reachable,
             fallback_enabled,
+            mirror_trust: AtomicBool::new(true),
         };
         // 控制面 DDL 幂等：CREATE SCHEMA IF NOT EXISTS + CREATE TABLE IF NOT EXISTS。
         this.init_schema()?;
@@ -173,9 +176,10 @@ impl KeyStore {
         )?;
         g.commit()?;
 
-        // write-through 到镜像（PG 已提交，镜像失败只记日志不回滚）。
-        if let Some(m) = &self.mirror {
-            let _ = m.upsert_key(
+        // write-through 到镜像（PG 已提交，镜像失败走 [`Self::mirror_write`] 的
+        // 删行 / 关通道兜底）。
+        self.mirror_write(&id, |m| {
+            m.upsert_key(
                 &id,
                 label,
                 &hash,
@@ -190,8 +194,8 @@ impl KeyStore {
                 ttl_expires_at,
                 created_by,
                 Some(&hint),
-            );
-        }
+            )
+        });
 
         Ok(KeyRecord {
             id,
@@ -214,7 +218,11 @@ impl KeyStore {
                     return Err(Error::Denied(format!("unknown key id '{id}'")))
                 }
                 Err(e) => {
-                    // PG 侧真出错，标记不可达，走 fallback。
+                    // PG 侧真出错，标记不可达。fallback 能不能走由
+                    // [`Self::try_fallback`] 自己判（开关 + 镜像可信度），这里不做
+                    // 第二次判断 —— 曾经这里是无条件调用，结果
+                    // `fallback_enabled=false` 只在下面 `pg_reachable==false` 分支生效，
+                    // PG 报错那一次照样从本地镜像发了凭据。
                     self.pg_reachable.store(false, Ordering::Release);
                     if let Some(outcome) = self.try_fallback(id, &hash)? {
                         return Ok(outcome);
@@ -223,17 +231,24 @@ impl KeyStore {
                 }
             }
         }
-        if self.fallback_enabled {
-            if let Some(outcome) = self.try_fallback(id, &hash)? {
-                return Ok(outcome);
-            }
+        if let Some(outcome) = self.try_fallback(id, &hash)? {
+            return Ok(outcome);
         }
         Err(Error::Unavailable(format!(
             "PG control plane is unreachable and no local mirror has key '{id}'"
         )))
     }
 
+    /// 镜像 fallback 认证的唯一入口。开关与镜像可信度都在这里收口：调用方
+    /// 不需要（也不应该）自己再判一次 `fallback_enabled`，否则总有一条调用路径
+    /// 漏判 —— 两条路径（PG 报错、PG 已标记不可达）就是曾经漏判的那两条。
+    ///
+    /// 返回 `Ok(None)` 意思是“本地镜像回答不了这个问题”，由调用方决定怎么
+    /// 报；`Err(Denied)` 是“本地明确不认这个凭据”。
     fn try_fallback(&self, id: &str, hash: &str) -> Result<Option<AuthedKey>> {
+        if !self.fallback_enabled || !self.mirror_trust.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let Some(m) = &self.mirror else {
             return Ok(None);
         };
@@ -263,6 +278,42 @@ impl KeyStore {
                 view,
                 ro,
             })),
+        }
+    }
+
+    /// 治理动词的 write-through：镜像写失败就把这一行删掉，删不掉就不再用镜像。
+    ///
+    /// 调用点在 PG 提交之后，PG 已是权威真相，所以这里不把整个操作反报成失败
+    /// （新 secret 已经发出去了，报 Err 只会让调用方以为旧的还能用）。但镜像里
+    /// 静默留着一个已作废的行更糟：fallback 会拿它放行 PG 已经不认的凭据。于是
+    /// 两级兜底：
+    /// - 删行：`authenticate_fallback` 回 `None` → `authenticate` 报 `Unavailable`
+    ///   （拒绝），fail-closed；PG 恢复后由下一次成功的 write-through 重建。
+    /// - 连删都失败（镜像本身不可用）：置 `mirror_trust=false`，整条 fallback
+    ///   通道关掉 —— 宁可不服务，也不拿一份无法纠正的副本发凭据。
+    fn mirror_write(
+        &self,
+        id: &str,
+        write: impl FnOnce(&Mirror) -> std::result::Result<(), crate::Error>,
+    ) {
+        let Some(m) = &self.mirror else {
+            return;
+        };
+        let Err(e) = write(m) else {
+            return;
+        };
+        match m.forget_key(id) {
+            Ok(()) => tracing::warn!(
+                "control mirror write-through failed for key '{id}' ({e}); \
+                 row dropped, fallback will reject it until PG recovers"
+            ),
+            Err(de) => {
+                self.mirror_trust.store(false, Ordering::Release);
+                tracing::warn!(
+                    "control mirror unusable for key '{id}': write {e}, delete {de}; \
+                     fallback disabled until restart"
+                );
+            }
         }
     }
 
@@ -325,9 +376,7 @@ impl KeyStore {
         if n == 0 {
             return Err(Error::Denied(format!("no live key with id '{id}'")));
         }
-        if let Some(m) = &self.mirror {
-            let _ = m.revoke_key(id, &ts);
-        }
+        self.mirror_write(id, |m| m.revoke_key(id, &ts));
         Ok(())
     }
 
@@ -347,11 +396,10 @@ impl KeyStore {
         if n == 0 {
             return Err(Error::Denied(format!("no live key with id '{id}'")));
         }
-        if let Some(m) = &self.mirror {
-            // 镜像没有单列 UPDATE secret 的方法，走 upsert 兜底：读一行、写回。
-            // 未来若嫌绕可以给 Mirror 加 rotate_key；此处简化。
-            let _ = m.set_meta(&format!("rotate_{id}"), &hash);
-        }
+        // 镜像必须真的把 `secret_hash` 改掉：`authenticate_fallback` 比的就是这一
+        // 列，只往 `mirror_meta` 记一条 `rotate_<id>` 等于没写 —— 轮换后 PG 不可达
+        // 时，镜像会继续放行旧 secret，而旧 secret 恰恰是轮换要作废的东西。
+        self.mirror_write(id, |m| m.rotate_key(id, &hash, Some(&hint)));
         Ok(KeyRecord {
             id: id.to_string(),
             secret,
@@ -372,9 +420,7 @@ impl KeyStore {
         if n == 0 {
             return Err(Error::Denied(format!("no key with id '{id}'")));
         }
-        if let Some(m) = &self.mirror {
-            let _ = m.set_ro(id, ro);
-        }
+        self.mirror_write(id, |m| m.set_ro(id, ro));
         Ok(())
     }
 

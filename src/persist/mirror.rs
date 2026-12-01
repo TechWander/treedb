@@ -161,6 +161,27 @@ impl Mirror {
         Ok(())
     }
 
+    /// 轮换密钥：只改 `secret_hash` / `secret_hint` 两列，身份、归属、审计历史
+    /// 全留 —— 与 PG 侧 `rotate()` 的 UPDATE 同形。
+    ///
+    /// 必须落在 `secret_hash` 上：[`Mirror::authenticate_fallback`] 比的就是这一
+    /// 列。写到别处（比如 `mirror_meta` 里塞一条 `rotate_<id>`）等于没写，镜像
+    /// 仍是旧摘要，fallback 会继续放行已经被轮换掉的旧 secret。
+    pub fn rotate_key(
+        &self,
+        id: &str,
+        secret_hash: &str,
+        secret_hint: Option<&str>,
+    ) -> Result<(), crate::Error> {
+        let c = self.conn.lock();
+        c.execute(
+            "UPDATE api_keys SET secret_hash=?2, secret_hint=?3 WHERE id=?1",
+            params![id, secret_hash, secret_hint],
+        )
+        .map_err(|e| crate::Error::Mirror(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn set_ro(&self, id: &str, ro: bool) -> Result<(), crate::Error> {
         let c = self.conn.lock();
         c.execute(
@@ -178,6 +199,16 @@ impl Mirror {
             params![id, ts],
         )
         .map_err(|e| crate::Error::Mirror(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 抹掉镜像里的这一行。write-through 失败时的 fail-closed 兜底：行不在，
+    /// `authenticate_fallback` 回 `None`，上层得到 `Unavailable`（拒绝）—— 比留着
+    /// 一个权威侧已作废的凭据安全。PG 恢复后由下一次成功的 write-through 重建。
+    pub fn forget_key(&self, id: &str) -> Result<(), crate::Error> {
+        let c = self.conn.lock();
+        c.execute("DELETE FROM api_keys WHERE id=?1", params![id])
+            .map_err(|e| crate::Error::Mirror(e.to_string()))?;
         Ok(())
     }
 
@@ -594,6 +625,119 @@ mod tests {
             FallbackOutcome::Ok { label, .. } => assert_eq!(label, "second"),
             _ => panic!("wrong outcome"),
         }
+    }
+
+    /// 轮换必须改到 `secret_hash` 这一列上 —— 这是 `authenticate_fallback` 唯
+    /// 一比对的列。旧实现往 `mirror_meta` 写一条 `rotate_<id>`，摘要原封不动，
+    /// 于是“轮换后旧 secret 作废”在 fallback 路径上根本不成立。这一段就是把那个
+    /// 差别钉住：真列生效、假列无效，且身份列全留。
+    #[test]
+    fn rotate_key_replaces_the_hash_fallback_reads() {
+        let d = tmp();
+        let m = Mirror::open(d.path()).expect("open");
+        m.upsert_key(
+            "k1",
+            "label-keep",
+            "old-hash",
+            "2026-01-01T00:00:00+00:00",
+            None,
+            None,
+            "any",
+            Some("v1"),
+            true,
+            Some("owner1"),
+            Some("note1"),
+            None,
+            Some("creator"),
+            Some("old..hint"),
+        )
+        .expect("upsert");
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(matches!(
+            m.authenticate_fallback("k1", "old-hash", now).unwrap(),
+            Some(FallbackOutcome::Ok { .. })
+        ));
+
+        m.rotate_key("k1", "new-hash", Some("new..hint")).expect("rotate");
+
+        // 旧 secret 不再被镜像接受。
+        assert!(matches!(
+            m.authenticate_fallback("k1", "old-hash", now).unwrap(),
+            Some(FallbackOutcome::BadSecret)
+        ));
+        // 新 secret 被接受，且 ro / view / owner / label 都是原来那一行。
+        match m
+            .authenticate_fallback("k1", "new-hash", now)
+            .unwrap()
+            .expect("row still live")
+        {
+            FallbackOutcome::Ok {
+                label,
+                ro,
+                view,
+                owner,
+                scope,
+            } => {
+                assert_eq!(label, "label-keep");
+                assert!(ro, "rotate must not reset ro");
+                assert_eq!(view.as_deref(), Some("v1"));
+                assert_eq!(owner.as_deref(), Some("owner1"));
+                assert_eq!(scope, "any");
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+
+        // 反面：往别的表写一条同名的“轮换记录”不会改变认证结果。
+        m.set_meta("rotate_k1", "ghost-hash")
+            .expect("set_meta must still work");
+        assert!(matches!(
+            m.authenticate_fallback("k1", "ghost-hash", now).unwrap(),
+            Some(FallbackOutcome::BadSecret)
+        ));
+    }
+
+    /// write-through 失败后的兜底靠删行：行没了 `authenticate_fallback` 回 `None`，
+    /// 上层得到的是“回答不了”（拒服）而不是“旧的还能用”。
+    #[test]
+    fn forget_key_leaves_fallback_silent() {
+        let d = tmp();
+        let m = Mirror::open(d.path()).expect("open");
+        m.upsert_key(
+            "k2",
+            "l",
+            "h",
+            "2026-01-01T00:00:00+00:00",
+            None,
+            None,
+            "any",
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("upsert");
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(m.authenticate_fallback("k2", "h", now).unwrap().is_some());
+        m.forget_key("k2").expect("forget");
+        assert!(m.authenticate_fallback("k2", "h", now).unwrap().is_none());
+        assert!(!m.live_key_ids().unwrap().iter().any(|i| i == "k2"));
+        // 删不存在的行不报错（兜底路径自身不能再失败）。
+        m.forget_key("k2").expect("forget twice");
+    }
+
+    /// 镜像里没这行时 `rotate_key` 是空操作：不能凭空造出一行可认证的密钥。
+    /// 否则“PG 不可达 + 镜像缺行”会从 `Unavailable` 变成“新 secret 能登录”。
+    #[test]
+    fn rotate_key_does_not_materialise_a_missing_row() {
+        let d = tmp();
+        let m = Mirror::open(d.path()).expect("open");
+        m.rotate_key("ghost", "h", Some("hint")).expect("no-op");
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(m.authenticate_fallback("ghost", "h", now).unwrap().is_none());
+        assert!(m.live_key_ids().unwrap().is_empty());
     }
 
     #[test]
