@@ -309,23 +309,36 @@ fn num_after(text: &str, anchor: &str) -> Option<usize> {
 fn the_docs_agree_on_the_tier_totals() {
     let readme = doc("README.md");
     let design = doc("DESIGN.md");
+    let html = doc("docs.html");
+    // 三份文档、两个档位：本轮实测到的现状是 `docs.html` 快速开始那两行停在
+    // 159 / 190（`README.md` 与 `DESIGN.md` 已经跟着实跑更新），而旧规则只比
+    // README ↔ DESIGN，抓不到第三个文件。自洽面必须铺满三份。
     let anchors = [
-        ("README 默认档", "# 默认档 "),
-        ("README PG 档", "--features postgres-compat        # "),
-        ("DESIGN 默认档", "`cargo test --release` = **"),
-        ("DESIGN PG 档", "`--features postgres-compat` = **"),
-        ("DESIGN 多出的条数", "多出的 "),
+        ("README 默认档", "README.md", "# 默认档 "),
+        ("README PG 档", "README.md", "--features postgres-compat        # "),
+        ("DESIGN 默认档", "DESIGN.md", "`cargo test --release` = **"),
+        ("DESIGN PG 档", "DESIGN.md", "`--features postgres-compat` = **"),
+        ("DESIGN 多出的条数", "DESIGN.md", "多出的 "),
+        ("docs.html 默认档", "docs.html", "跑测试（默认档 "),
+        ("docs.html PG 档", "docs.html", "SQLite 镜像），"),
     ];
     let mut got: Vec<(String, usize)> = Vec::new();
-    for (name, anchor) in anchors {
-        let file = if name.starts_with("README") { "README.md" } else { "DESIGN.md" };
-        let n = num_after(if file == "README.md" { &readme } else { &design }, anchor)
-            .unwrap_or_else(|| panic!("{name}：在 {file} 里 `{:?}` 后面接不到数字", anchor));
+    for (name, file, anchor) in anchors {
+        let text = match file {
+            "README.md" => &readme,
+            "DESIGN.md" => &design,
+            _ => &html,
+        };
+        let n = num_after(text, anchor)
+            .unwrap_or_else(|| panic!("{name}：在 {file} 里 `{anchor:?}` 后面接不到数字"));
         got.push((name.into(), n));
     }
-    let (rd, rp, dd, dp, extra) = (got[0].1, got[1].1, got[2].1, got[3].1, got[4].1);
+    let (rd, rp, dd, dp, extra, hd, hp) =
+        (got[0].1, got[1].1, got[2].1, got[3].1, got[4].1, got[5].1, got[6].1);
     assert_eq!(rd, dd, "默认档总数：README 写 {rd}，DESIGN.md 写 {dd}");
     assert_eq!(rp, dp, "PG 档总数：README 写 {rp}，DESIGN.md 写 {dp}");
+    assert_eq!(hd, dd, "默认档总数：docs.html 写 {hd}，DESIGN.md 写 {dd}");
+    assert_eq!(hp, dp, "PG 档总数：docs.html 写 {hp}，DESIGN.md 写 {dp}");
     assert_eq!(
         dp - dd, extra,
         "DESIGN.md 自己说 PG 档多出 {extra} 条，但两档之差是 {} - {} = {}",

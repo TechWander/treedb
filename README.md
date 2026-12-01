@@ -270,8 +270,8 @@ treedb 对能力边界采取显式拒绝，而不是静默降级：
 Issue 和 PR 都欢迎。提交前请至少运行：
 
 ```sh
-cargo test --release                               # 默认档 332 passed / 0 failed / 4 ignored
-cargo test --release --features postgres-compat        # 363 passed / 0 failed / 10 ignored
+cargo test --release                               # 默认档 341 passed / 0 failed / 4 ignored
+cargo test --release --features postgres-compat        # 377 passed / 0 failed / 14 ignored
 ```
 
 默认依赖门由 [tests/independence.rs](tests/independence.rs) 守护：引擎本体应保持仅依赖 `libc + thiserror` 与标准库。性能相关 PR 请同时提供测试条件、原始输出和复现命令，避免把不同机器、不同盘、不同 pipeline 口径混在一张表里。
