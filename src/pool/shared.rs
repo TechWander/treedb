@@ -333,16 +333,23 @@ impl<'pool> TxGuard<'pool> {
 
     /// 惰性开启事务：第一次调用 `tx()` 时 BEGIN + SET LOCAL。这样上层
     /// 拿 guard 但不用（走 `Drop`）时连接不背一个空事务。
+    ///
+    /// `started` 在 **BEGIN 落地的那一刻**置位，不等 SET LOCAL：BEGIN 一旦成功，
+    /// 这条会话就已经在事务里了，之后任何失败都必须让 `Drop`/`rollback` 走
+    /// ROLLBACK。把它推迟到 SET LOCAL 之后，`SET LOCAL` 失败的路径会跳过
+    /// ROLLBACK，把一条开着事务的连接还回池子——下个借用者的 `BEGIN` 只是
+    /// 嵌套出一个子事务（PG 只警告不报错），那条幽灵事务带着它的快照与锁
+    /// 一直挂到下一次 COMMIT 为止。
     pub fn tx(&mut self) -> Result<Tx<'_>> {
         if !self.started {
             let conn = self.conn.as_mut().expect("conn alive before start");
             conn.raw()
                 .batch_execute("BEGIN")
                 .map_err(|e| Error::Pg(format!("BEGIN: {e}")))?;
+            self.started = true;
             conn.raw()
                 .batch_execute(&self.set_sql)
                 .map_err(|e| Error::Pg(format!("SET LOCAL: {e}")))?;
-            self.started = true;
         }
         let conn = self.conn.as_mut().expect("conn present after start");
         Ok(Tx {
@@ -567,6 +574,60 @@ impl SharedPoolManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `BEGIN` 成功、`SET LOCAL` 失败：连接不能带着事务回到池子里。
+    ///
+    /// 判据取服务端自己报的会话状态，不去猜 `TxGuard` 的私有字段：修复前
+    /// `started` 还没置位就返回 Err，`Drop` 跳过 ROLLBACK，`pg_stat_activity`
+    /// 把这条被归还的连接标成 `idle in transaction (aborted)`；修复后是
+    /// `idle`。观测连接与被测连接必须是两条不同后端，所以观察者在被测事务
+    /// 开始前就借走并一直握着（`max=2` 下 `drop(guard)` 归还的只会是 subject）。
+    #[test]
+    #[ignore = "需要真实 PG（TREEDB_PG_URI）"]
+    fn a_failed_set_local_still_ends_the_transaction() {
+        let uri = std::env::var("TREEDB_PG_URI").expect(
+            "TREEDB_PG_URI must be set, e.g. postgres://user:pw@127.0.0.1:5433/treedb_test",
+        );
+        let pool = Arc::new(SharedInstancePool::new(
+            uri,
+            PoolConfig {
+                warm: 0,
+                max: 2,
+                ..Default::default()
+            },
+        ));
+        let mut obs = pool.checkout().expect("checkout observer");
+        let mut subject = pool.checkout().expect("checkout subject");
+        // `pg_backend_pid()` 是 `integer`，取成 i64 会在反序列化那一层就报错。
+        let pid: i32 = subject
+            .raw()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .expect("backend pid")
+            .get(0);
+        // 一条必然报错的 SET LOCAL：BEGIN 已经落地，失败点落在它后面。
+        let mut g = TxGuard::new(
+            Arc::clone(&pool),
+            subject,
+            None,
+            "SET LOCAL search_path = \"\";;(broken".to_string(),
+        );
+        let e = g.tx().err().expect("a broken SET LOCAL must refuse");
+        assert!(e.to_string().contains("SET LOCAL"), "{e}");
+        drop(g); // 修复前：这里跳过 ROLLBACK，脏连接回到池里
+        let state: String = obs
+            .raw()
+            .query_one(
+                "SELECT state FROM pg_stat_activity WHERE pid = $1",
+                &[&pid],
+            )
+            .expect("state of the returned connection")
+            .get(0);
+        assert_eq!(
+            state, "idle",
+            "SET LOCAL 失败后连接被还回池子时仍开着事务（state={state}）"
+        );
+        assert_eq!(pool.idle(), 1, "连接要回到池里，不是被丢掉");
+    }
 
     #[test]
     fn manager_new_starts_empty_healthy() {
