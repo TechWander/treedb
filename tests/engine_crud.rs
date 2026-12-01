@@ -776,6 +776,66 @@ fn rename_rejects_cycles_and_type_mismatches() {
     );
 }
 
+/// 防环检查不能带跳数预算。旧实现只上溯 64 跳、走完就返回“不在子树内”，于是
+/// 把目录移进自己第 64 跳以下的后代不会被拦下 —— 环一旦落下，`..` 永远走不到
+/// 根，`is_in_subtree` 之后的每次上溯都会在环上打转。这里把深度推到 200，
+/// 并要求最深那一跳同样被 EINVAL 拒掉、现场不受损。
+#[test]
+fn cycle_guard_reaches_past_the_old_64_hop_budget() {
+    let d = Dir::new("rename_deep_cycle");
+    let mut e = d.open();
+    let v = mk_view(&mut e, "v");
+    let top = mk_dir(&mut e, v, 1, "top");
+    let mut cur = top.ino;
+    // 在 top 底下垒一条 200 层的链，最后一个是最深的后代。
+    for i in 0..200 {
+        cur = mk_dir(&mut e, v, cur, &format!("d{i}")).ino;
+    }
+    // top 在链头，深度 200 ≫ 旧的 64 跳预算：旧代码会在这里放行。
+    assert_eq!(
+        err_code(
+            &mut e,
+            &Op::Rename {
+                view: v,
+                old_parent: 1,
+                old_name: b"top".to_vec(),
+                new_parent: cur,
+                new_name: b"under".to_vec(),
+                flags: 0,
+            }
+        ),
+        errno::EINVAL,
+        "深度超过旧 64 跳预算的自指移动必须被拦下"
+    );
+    // 拒而不改现场：top 仍在根下，链尾仍在 top 子树里。
+    let t = match ok(&mut e, &Op::Lookup { view: v, parent: 1, name: b"top".to_vec() }) {
+        Reply::Node(n) => n,
+        other => panic!("被拒的 rename 把 top 弄丢了: {other:?}"),
+    };
+    assert_eq!(t.parent, 1);
+    // 同样的深度、但不是自己子树，必须照常放行（拦环不能顺手误伤合法移动）。
+    let side = mk_dir(&mut e, v, 1, "side");
+    assert!(matches!(
+        ok(
+            &mut e,
+            &Op::Rename {
+                view: v,
+                old_parent: 1,
+                old_name: b"top".to_vec(),
+                new_parent: side.ino,
+                new_name: b"top".to_vec(),
+                flags: 0,
+            }
+        ),
+        Reply::NodeRef(_) | Reply::Node(_)
+    ));
+    let moved = match ok(&mut e, &Op::Lookup { view: v, parent: side.ino, name: b"top".to_vec() }) {
+        Reply::Node(n) => n,
+        other => panic!("合法的跨目录移动没生效: {other:?}"),
+    };
+    assert_eq!(moved.parent, side.ino);
+}
+
 // ---------------------------------------------------------------- refs 账本
 
 #[test]

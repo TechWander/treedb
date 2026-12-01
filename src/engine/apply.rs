@@ -158,20 +158,32 @@ fn kind_of(s: &State, view: ViewId, ino: Ino) -> u8 {
 }
 
 /// `child` 是否落在 `anc` 的子树内（含自身）。rename 用来挡目录成环。
+///
+/// 父链必须走到根为止。旧实现只走 64 跳、预算耗尽就返回 `false`（＝“不在子树
+/// 内”），那是 fail-open：一棵深度超过 64 的合法目录树里，把目录移进自己某个 64
+/// 跳以上的后代不会被拦下；环一旦落下，之后的上溯就会在那个环上打转。
+///
+/// 所以这里带上已访问集把两个对象一起处理：真出现环（历史损坏或别处漏网的写入）
+/// 时不能无限上溯，也不能“看不见就当没有”，判到就一律拒（返回 true），宁可让
+/// 这次 rename 失败。目录 rename 不是热路径，O(深度) 的一次分配换“不留环”划算。
 fn is_in_subtree(s: &State, view: ViewId, anc: Ino, child: Ino) -> bool {
+    let mut seen: std::collections::HashSet<Ino> = std::collections::HashSet::new();
     let mut cur = child;
-    for _ in 0..64 {
+    loop {
         if cur == anc {
             return true;
         }
+        if !seen.insert(cur) {
+            return true; // 父链上已经走过这里：树里本来就有环，拒
+        }
         match s.nodes.get(&(view, cur)) {
-            // 根节点 parent 为 0，走到 0 即出树。
-            Some(n) if n.parent == cur || n.parent == 0 => return false,
+            // 根节点 parent 为 0，走到 0 即出树。自指节点同理：链已到头。
+            Some(n) if n.parent == 0 || n.parent == cur => return false,
             Some(n) => cur = n.parent,
+            // 节点不在树里（悬空 dentry）：父链断了，谈不上祖先关系。
             None => return false,
         }
     }
-    false
 }
 
 fn dir_empty(s: &State, view: ViewId, ino: Ino) -> bool {
