@@ -880,6 +880,32 @@ fn data_ref_ledger_keeps_exact_byte_invariant() {
     ok(&mut e, &commit_ref(v, a.ino, 200, 0));
     assert_eq!(refcount(&mut e, 200), (1, 1024));
 
+    // 同一对象重新提交、但这次内容变长了（只给 SA_DATA_REF，size 由 ref_bytes
+    // 隐式带出）：ref 没换，可这一笔持有的字节额已经跟着 size 走了。旧实现在
+    // `swap_data_ref` 里「ref 相同就 return」，账本停在 1024 而 inode 已是 5000，
+    // 不变量从这里开始静默分叉（回复、日志、错误码全都不会报）。
+    ok(&mut e, &commit_ref(v, a.ino, 200, 5000));
+    assert_eq!(getattr(&mut e, v, a.ino).size, 5000, "ref_bytes 隐式带出的 size 要落地");
+    assert_eq!(refcount(&mut e, 200), (1, 5000), "同对象改长度必须补进账本");
+
+    // 同时给 SA_SIZE 与 SA_DATA_REF、而 ref 未变：只能补一次差额。上面那个
+    // same-ref 分支已经按 `prev_size → node.size` 记过账，尾部 SA_SIZE 补偿块
+    // 若再记一遍就是双计——这一条是那次改动的反向守卫。
+    ok(&mut e, &Op::Setattr {
+        view: v,
+        ino: a.ino,
+        valid: SA_SIZE | SA_DATA_REF,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+        size: 700,
+        atime: 0,
+        mtime: 0,
+        data_ref: blk(200),
+        ref_bytes: 0,
+    });
+    assert_eq!(refcount(&mut e, 200), (1, 700), "同 ref 的 size+data_ref 只能补一次");
+
     // 释放：把 ref 换成**空字节串**（引擎侧「空 = 未提交内容」），等价于减引用。
     // 写成字面 Setattr 而不走 `commit_ref`：后者的编号参数会被 `blk()` 折成一个
     // 真键，0 号也是对象，不是“没有对象”。

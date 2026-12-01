@@ -278,6 +278,14 @@ impl RefBook {
 /// 不变量 `refs[d].bytes == Σ 持有 d 的 inode.size` 因此始终成立。
 fn swap_data_ref(node: &mut Node, book: &mut RefBook, prev_size: u64, new_ref: DataRef) {
     if node.data_ref == new_ref {
+        // ref 没换 ≠ 账没变：同一个对象重新提交（内容变长/变短，调用方只给
+        // `SA_DATA_REF`，size 由 `ref_bytes` 隐式带出）时，这一笔持有的字节额已经
+        // 跟着 size 走了。旧实现在这里直接 return，账本继续按 `prev_size` 记，
+        // inode 已是新 size —— 不变量从这一刻起分叉，而且是静默的（回复与日志都
+        // 不会报错）。补一次 resize，口径与「换对象」两腿完全一致。
+        if !node.data_ref.is_empty() && node.size != prev_size {
+            book.resize(&node.data_ref, prev_size, node.size);
+        }
         return;
     }
     if !node.data_ref.is_empty() {
@@ -985,7 +993,11 @@ pub fn translate(s: &State, now: i64, op: &Op) -> (Vec<Log>, Reply) {
                 swap_data_ref(&mut node, &mut book, prev_size, data_ref.clone());
             }
             // 只改 size、ref 未变（换 ref 时已按新 size 记账）：补差额。
+            // `SA_DATA_REF` 一起给时不能再补：same-ref 那条腿已经在
+            // `swap_data_ref` 里按 `prev_size → node.size` 记过一次，两个分支
+            // 同时生效会把同一笔差额记两遍。
             if *valid & SA_SIZE != 0
+                && *valid & SA_DATA_REF == 0
                 && !node.data_ref.is_empty()
                 && node.data_ref == prev_ref
                 && node.size != prev_size
