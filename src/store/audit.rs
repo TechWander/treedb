@@ -160,15 +160,31 @@ impl AuditWriter {
         if !self.pg_reachable.load(Ordering::Acquire) {
             return self.spill_to_mirror(rows);
         }
-        let mut g = match self.pool.begin_control_tx() {
-            Ok(g) => g,
-            Err(e) => {
-                self.pg_reachable.store(false, Ordering::Release);
-                return self.spill_to_mirror(rows).map(|_| ()).map_err(|_| e);
-            }
-        };
+        // 一条失败处理路径盖住四个断点（checkout / BEGIN / INSERT / COMMIT）。
+        // 之前 `g.tx()?` 与 `g.commit()?` 是裸 `?`：行已经从缓冲区 `take` 出来了，
+        // 直接 return 就是把整批审计丢进虚空——PG 抖一下少一批，而且没人知道少了，
+        // 因为 `push()`/`flush_now()` 的调用方只看得到错误本身。断在哪一段都一样：
+        // 这批没有落库保证，先标记不可达，再把行交给镜像。
+        if let Err(e) = self.deliver(&rows) {
+            self.pg_reachable.store(false, Ordering::Release);
+            return self
+                .spill_to_mirror(rows)
+                .map(|_| ())
+                .map_err(|_| Error::Pg(format!("flush failed and spill failed: {e}")));
+        }
+        Ok(())
+    }
+
+    /// 把一批行交给 PG，要么整批提交、要么报错。失败时 `TxGuard` 的 `Drop` 已经
+    /// ROLLBACK 并把连接归还池子，所以调用方拿到的语义只是「这批没落库」。
+    ///
+    /// COMMIT 失败算「没落库」而不是「不确定」：宁可重复不可丢——`mcp_calls` 是
+    /// insert-only 的，重复行只是同一次调用出现两行，而丢掉的行永远不会有人发现
+    /// 少了几行。
+    fn deliver(&self, rows: &[AuditRow]) -> Result<()> {
+        let mut g = self.pool.begin_control_tx()?;
         let mut tx = g.tx()?;
-        for r in &rows {
+        for r in rows {
             let params: &[&(dyn ToSql + Sync)] = &[
                 &r.ts,
                 &r.key_id,
@@ -178,25 +194,14 @@ impl AuditWriter {
                 &r.ok,
                 &r.detail,
             ];
-            match tx.execute(
+            tx.execute(
                 "INSERT INTO grovefs_control.mcp_calls
                  (ts,key_id,key_label,method,tool,ok,detail)
                  VALUES ($1,$2,$3,$4,$5,$6,$7)",
                 params,
-            ) {
-                Ok(_) => {}
-                Err(e) => {
-                    drop(tx);
-                    self.pg_reachable.store(false, Ordering::Release);
-                    return self
-                        .spill_to_mirror(rows)
-                        .map(|_| ())
-                        .map_err(|_| Error::Pg(format!("flush failed and spill failed: {e}")));
-                }
-            }
+            )?;
         }
-        g.commit()?;
-        Ok(())
+        g.commit()
     }
 
     fn spill_to_mirror(&self, rows: Vec<AuditRow>) -> Result<()> {
@@ -232,6 +237,93 @@ impl AuditWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「不丢一行」的底线：断在 checkout / BEGIN / INSERT / COMMIT 任何一段，
+    /// 行都得回到镜像里，而不是随 `Vec` 一起消失。
+    ///
+    /// 这里用不合法 URI 让失败落在最前面那一段，但走的是 `flush_batch` 里唯一
+    /// 一条失败处理路径：`deliver` 把四段的失败收敛成同一个 `Err`，所以这一条
+    /// 断言同时钉住四个断点。修复前只有 checkout 有 spill，`g.tx()?` 与
+    /// `g.commit()?` 是裸 `?`——行已经离开缓冲区，返回时整批静默蒸发。
+    #[test]
+    fn an_outage_flush_lands_in_the_mirror_instead_of_the_void() {
+        let dir = tempfile::tempdir().unwrap();
+        // `SharedInstancePool::new` 本身就返回 `Arc`，这里再套一层会变成 `Arc<Arc<_>>`。
+        let pool = SharedInstancePool::new(
+            "postgres://invalid-host-for-treedb.invalid:1/db".to_string(),
+            crate::PoolConfig {
+                warm: 0,
+                max: 1,
+                checkout_timeout: std::time::Duration::from_millis(10),
+                ..Default::default()
+            },
+        );
+        let mirror = Arc::new(Mirror::open(dir.path()).expect("mirror open"));
+        let reachable = Arc::new(AtomicBool::new(true));
+        // 手工构造：跳过 init_schema（PG 不可达时那步也做不了）。
+        let writer = AuditWriter {
+            pool,
+            mirror: Some(Arc::clone(&mirror)),
+            pg_reachable: Arc::clone(&reachable),
+            config: StoreConfig::default(),
+            buffer: parking_lot::Mutex::new(Vec::new()),
+        };
+        let rows: Vec<AuditRow> = (0..3)
+            .map(|i| AuditRow {
+                ts: format!("2026-01-01T00:00:0{i}Z"),
+                key_id: Some(format!("k{i}")),
+                key_label: None,
+                method: "tools/call".into(),
+                tool: format!("view.{i}"),
+                ok: true,
+                detail: String::new(),
+            })
+            .collect();
+        writer
+            .flush_batch(rows.clone())
+            .expect("PG 不可达要由镜像吸收，不是把错误抛回 hot path");
+        let pending = mirror.pending_audit(10).unwrap();
+        assert_eq!(pending.len(), 3, "一行都不能少: {pending:?}");
+        assert!(
+            !reachable.load(Ordering::Acquire),
+            "失败后必须改口说 PG 不可达，下一批不再去撞"
+        );
+    }
+
+    /// 没配镜像时的诚实边界：行确实会丢，但必须返回 Ok 之内的“已知放弃”，
+    /// 并把会话标成不可达——不能谎称写进去了，也不能把错误抛给调用方。
+    #[test]
+    fn an_outage_without_a_mirror_reports_the_loss_itself() {
+        let pool = SharedInstancePool::new(
+            "postgres://invalid-host-for-treedb.invalid:1/db".to_string(),
+            crate::PoolConfig {
+                warm: 0,
+                max: 1,
+                checkout_timeout: std::time::Duration::from_millis(10),
+                ..Default::default()
+            },
+        );
+        let reachable = Arc::new(AtomicBool::new(true));
+        let writer = AuditWriter {
+            pool,
+            mirror: None,
+            pg_reachable: Arc::clone(&reachable),
+            config: StoreConfig::default(),
+            buffer: parking_lot::Mutex::new(Vec::new()),
+        };
+        let row = AuditRow {
+            ts: "2026-01-01T00:00:00Z".into(),
+            key_id: None,
+            key_label: None,
+            method: "tools/call".into(),
+            tool: "view.list".into(),
+            ok: true,
+            detail: String::new(),
+        };
+        writer.flush_batch(vec![row]).expect("无镜像时丢弃是有文档的边界，不是错误");
+        assert!(!reachable.load(Ordering::Acquire));
+        assert_eq!(writer.buffered(), 0, "被 `take` 走的行不能留在缓冲区里“假装还在排队”");
+    }
 
     #[test]
     fn audit_row_clone() {
