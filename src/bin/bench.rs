@@ -2256,6 +2256,10 @@ fn warm_span() -> usize {
 ///
 /// `nonce` 是本次进程的启动时间：没有它，同一数据目录上重跑 create/key 就
 /// 全在撞 EEXIST，量到的是“已存在”这条早退路径，不是真的建项开销。
+///
+/// 9 个参数是各 `op` 变体字段的并集（当前分支用不到的那几项不读），
+/// 拆参会让十五种造法各自拼一遍参数。
+#[allow(clippy::too_many_arguments)]
 fn build(
     op: &str,
     view: u32,

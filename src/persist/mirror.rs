@@ -282,6 +282,9 @@ impl Mirror {
 
     // ---- audit buffer --------------------------------------------------
 
+    /// 记一条 MCP 调用审计。参数顺序与 `mcp_calls_buffer` 的列一一对应
+    /// （同上面 `upsert_key` 的口径）。
+    #[allow(clippy::too_many_arguments)]
     pub fn buffer_audit(
         &self,
         ts: &str,

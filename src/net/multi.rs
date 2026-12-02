@@ -245,6 +245,10 @@ pub(crate) fn serve(
 ///
 /// 不兜住的话，一条前端线程静默死掉，它手里的连接从此没人收包，而进程还"看着
 /// 像在正常服务"。
+///
+/// 参数多是有意的：这张表就是一条 worker 线程的装配线，收拢成结构体只是把
+/// 同一个列表挪个地方写，调用点还得逐字段填。
+#[allow(clippy::too_many_arguments)]
 fn guarded_worker(
     w: WorkerCfg,
     listener: TcpListener,
@@ -276,6 +280,7 @@ fn guarded_worker(
 ///
 /// `w` 按引用传：它现在含一个 `Arc`，搬进 `worker_loop` 会让下面那句
 /// 「panic 了要报 worker 序号」拿不到值。
+#[allow(clippy::too_many_arguments)] // 装配线同 `guarded_worker`
 fn worker_loop(
     w: &WorkerCfg,
     listener: TcpListener,
@@ -1108,6 +1113,7 @@ fn register(
 }
 
 /// 处理一条转发出的批次。`wi` 是它的来路，答案原路送回。
+#[allow(clippy::too_many_arguments)] // 装配线同 `guarded_worker`
 fn accept_batch(
     fwd: Forwarded,
     wi: usize,
@@ -1154,6 +1160,7 @@ fn accept_batch(
 }
 
 /// 唯一提交线程：收齐所有 worker 的批次 → 定序执行 → 一次 fsync → 原路送回。
+#[allow(clippy::too_many_arguments)] // 装配线同 `guarded_worker`
 fn committer(
     cfg: &ServerConfig,
     engine: &mut Engine,

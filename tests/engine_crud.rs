@@ -1868,6 +1868,7 @@ fn rowrange_op(
 }
 
 /// 区间读的一页：`(主键序, end)`。
+#[allow(clippy::too_many_arguments)] // 这张表就是 `rowrange_op` 的入参表
 fn range_page(
     e: &mut Engine,
     table: &str,

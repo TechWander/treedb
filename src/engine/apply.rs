@@ -205,6 +205,9 @@ fn alloc_ino(name: &[u8], meta: &ViewMeta) -> (Ino, Log) {
     )
 }
 
+/// 新建一个 `Node`。参数表与 `Node` 的字段一一对应（`mode/uid/gid` 就是
+/// 属性列，`now` 同时填三个时间戳），收拢成结构体只会多一层跳转。
+#[allow(clippy::too_many_arguments)]
 fn new_node(ino: Ino, parent: Ino, name: &[u8], kind: Kind, mode: u32, uid: u32, gid: u32, now: i64) -> Node {
     Node {
         ino,
