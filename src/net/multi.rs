@@ -317,9 +317,9 @@ fn worker_loop(
         }
         dirty.clear();
 
-        for i in 0..n as usize {
-            let fd = events[i].u64 as i32;
-            let bits = events[i].events as u32;
+        for ev in &events[..n as usize] {
+            let fd = ev.u64 as i32;
+            let bits = ev.events;
 
             // ---- committer 的答话 ----
             if fd == wfd {
@@ -337,38 +337,34 @@ fn worker_loop(
 
             // ---- 新连接 ----
             if fd == lfd {
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _addr)) => {
-                            // **先加再判超**，不能读-比-加：多条 worker 同时
-                            // accept 时，两条线程会同时看到 `max-1` 而各收一条，
-                            // 实际上限就变成 max + 并发 worker 数。代价是下面
-                            // 两条失败路径要把这个名额退回去。
-                            let now = cnt.live.fetch_add(1, Ordering::Relaxed) + 1;
-                            if w.max_conn > 0 && now > w.max_conn {
-                                cnt.live.fetch_sub(1, Ordering::Relaxed);
-                                let r = cnt.refused.fetch_add(1, Ordering::Relaxed) + 1;
-                                crate::net::server::note_refusal(r, w.max_conn);
-                                drop(stream);
-                                continue;
-                            }
-                            if stream.set_nonblocking(true).is_err() || tune_conn(&stream).is_err() {
-                                cnt.live.fetch_sub(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let id = next_id;
-                            next_id += 1;
-                            let c = Conn::new(stream, id, w.require_secure);
-                            let nfd = c.fd;
-                            epoll_set(ep, nfd, false)?;
-                            by_id.insert(id, nfd);
-                            conns.insert(nfd, c);
-                            cnt.accepted.fetch_add(1, Ordering::Relaxed);
-                            cnt.peak.fetch_max(now as u64, Ordering::Relaxed);
-                        }
-                        // WouldBlock（backlog 已空）或 EMFILE：留给下一轮。
-                        Err(_) => break,
+                // 一直 accept 到 WouldBlock（backlog 已空）或 EMFILE 为止，
+                // 剩下的连接留给下一轮。
+                while let Ok((stream, _addr)) = listener.accept() {
+                    // **先加再判超**，不能读-比-加：多条 worker 同时
+                    // accept 时，两条线程会同时看到 `max-1` 而各收一条，
+                    // 实际上限就变成 max + 并发 worker 数。代价是下面
+                    // 两条失败路径要把这个名额退回去。
+                    let now = cnt.live.fetch_add(1, Ordering::Relaxed) + 1;
+                    if w.max_conn > 0 && now > w.max_conn {
+                        cnt.live.fetch_sub(1, Ordering::Relaxed);
+                        let r = cnt.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                        crate::net::server::note_refusal(r, w.max_conn);
+                        drop(stream);
+                        continue;
                     }
+                    if stream.set_nonblocking(true).is_err() || tune_conn(&stream).is_err() {
+                        cnt.live.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    let c = Conn::new(stream, id, w.require_secure);
+                    let nfd = c.fd;
+                    epoll_set(ep, nfd, false)?;
+                    by_id.insert(id, nfd);
+                    conns.insert(nfd, c);
+                    cnt.accepted.fetch_add(1, Ordering::Relaxed);
+                    cnt.peak.fetch_max(now as u64, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -438,17 +434,14 @@ fn worker_loop(
 
             // ---- 拆帧 + 解码 ----
             let mut frames: Vec<Result<Vec<u8>>> = Vec::new();
-            loop {
-                match conns.get_mut(&fd) {
-                    Some(c) => match c.rx.take_frame() {
-                        Ok(Some(p)) => frames.push(Ok(p)),
-                        Ok(None) => break,
-                        Err(e) => {
-                            frames.push(Err(e));
-                            break;
-                        }
-                    },
-                    None => break,
+            while let Some(c) = conns.get_mut(&fd) {
+                match c.rx.take_frame() {
+                    Ok(Some(p)) => frames.push(Ok(p)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        frames.push(Err(e));
+                        break;
+                    }
                 }
             }
             let mut ops: Vec<Op> = Vec::with_capacity(frames.len());
@@ -689,12 +682,9 @@ fn fill_answer(
     by_id: &HashMap<u64, i32>,
     ans: Answer,
 ) -> Option<i32> {
-    let fd = match by_id.get(&ans.conn) {
-        Some(f) => *f,
-        // 连接已经关了：答案作废。里面的写仍然已经 fsync —— 那是"已落盘但
-        // 没 ack"，与单线程时同一时刻客户端断连的结果完全一致。
-        None => return None,
-    };
+    // 查不到就是连接已经关了：答案作废（`?` 那支）。里面的写仍然已经 fsync
+    // —— 那是"已落盘但没 ack"，与单线程时同一时刻客户端断连的结果完全一致。
+    let fd = *by_id.get(&ans.conn)?;
     let c = conns.get_mut(&fd)?;
     let mut left = ans.frames.into_iter();
     for slot in c.out.iter_mut() {

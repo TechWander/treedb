@@ -617,10 +617,12 @@ pub(crate) fn epoll_set(ep: i32, fd: i32, want_write: bool) -> Result<()> {
     let mut ev = unsafe { std::mem::zeroed::<libc::epoll_event>() };
     ev.events = libc::EPOLLIN as u32 | if want_write { libc::EPOLLOUT as u32 } else { 0 };
     ev.u64 = fd as u64;
-    if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
-        if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_MOD, fd, &mut ev) } < 0 {
-            return Err(Error::Io(format!("epoll_ctl(fd={fd}): {}", last_os())));
-        }
+    // `&&` 的短路正好是语义本身：ADD 成功就不必再碰内核，撞了 EEXIST
+    // 才是真正要做的 MOD（见函数注释）。
+    if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0
+        && unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_MOD, fd, &mut ev) } < 0
+    {
+        return Err(Error::Io(format!("epoll_ctl(fd={fd}): {}", last_os())));
     }
     Ok(())
 }
@@ -786,44 +788,39 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
         let mut round = Round::default();
         dirty.clear();
 
-        for i in 0..n as usize {
-            let fd = events[i].u64 as i32;
-            let bits = events[i].events as u32;
+        for ev in &events[..n as usize] {
+            let fd = ev.u64 as i32;
+            let bits = ev.events;
 
             if fd == lfd {
                 // ---- 新连接：一条 epoll 事件可能对应多个 backlog ----
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _addr)) => {
-                            // 上限判定放在 accept 之后、注册之前：一条已经落在
-                            // 接受队列里的连接必须被拿出来再关，否则它会永远占着
-                            // 队列位（关掉未 accept 的 fd 需要关闭监听 socket）。
-                            if cfg.max_conn > 0 && conns.len() >= cfg.max_conn {
-                                drop(stream);
-                                rep.refused += 1;
-                                note_refusal(rep.refused, cfg.max_conn);
-                                continue;
-                            }
-                            if stream.set_nonblocking(true).is_err() || tune_conn(&stream).is_err() {
-                                continue;
-                            }
-                            // id 在多 worker 模式才用得到；单线程按 fd 索引，
-                            // 永远不路由应答，故统一填 0。
-                            let c = Conn::new(stream, 0, cfg.require_secure);
-                            let nfd = c.fd;
-                            epoll_set(ep, nfd, false)?;
-                            conns.insert(nfd, c);
-                            rep.accepted += 1;
-                            let now = conns.len();
-                            if now > rep.peak_conns {
-                                rep.peak_conns = now;
-                            }
-                            live.store(now, Ordering::Relaxed);
-                        }
-                        // WouldBlock（读完 backlog）或 EMFILE 等：都退出本轮
-                        // accept，fd 留给下一轮（监听 socket 仍可读）。
-                        Err(_) => break,
+                // 读到 WouldBlock（读完 backlog）或 EMFILE 就退出本轮
+                // accept，fd 留给下一轮（监听 socket 仍可读）。
+                while let Ok((stream, _addr)) = listener.accept() {
+                    // 上限判定放在 accept 之后、注册之前：一条已经落在
+                    // 接受队列里的连接必须被拿出来再关，否则它会永远占着
+                    // 队列位（关掉未 accept 的 fd 需要关闭监听 socket）。
+                    if cfg.max_conn > 0 && conns.len() >= cfg.max_conn {
+                        drop(stream);
+                        rep.refused += 1;
+                        note_refusal(rep.refused, cfg.max_conn);
+                        continue;
                     }
+                    if stream.set_nonblocking(true).is_err() || tune_conn(&stream).is_err() {
+                        continue;
+                    }
+                    // id 在多 worker 模式才用得到；单线程按 fd 索引，
+                    // 永远不路由应答，故统一填 0。
+                    let c = Conn::new(stream, 0, cfg.require_secure);
+                    let nfd = c.fd;
+                    epoll_set(ep, nfd, false)?;
+                    conns.insert(nfd, c);
+                    rep.accepted += 1;
+                    let now = conns.len();
+                    if now > rep.peak_conns {
+                        rep.peak_conns = now;
+                    }
+                    live.store(now, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -897,17 +894,14 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
 
             // ---- 拆帧并 stage ----
             let mut frames: Vec<Result<Vec<u8>>> = Vec::new();
-            loop {
-                match conns.get_mut(&fd) {
-                    Some(c) => match c.rx.take_frame() {
-                        Ok(Some(p)) => frames.push(Ok(p)),
-                        Ok(None) => break,
-                        Err(e) => {
-                            frames.push(Err(e));
-                            break;
-                        }
-                    },
-                    None => break,
+            while let Some(c) = conns.get_mut(&fd) {
+                match c.rx.take_frame() {
+                    Ok(Some(p)) => frames.push(Ok(p)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        frames.push(Err(e));
+                        break;
+                    }
                 }
             }
             let mut ops: Vec<Op> = Vec::with_capacity(frames.len());
