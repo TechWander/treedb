@@ -190,6 +190,7 @@ impl Wal {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false) // 打开已有 WAL 绝不能清空：坏尾由下面按扫描结果截
             .open(path)
             .map_err(|e| Error::Io(format!("open wal {}: {e}", path.display())))?;
         let (last_seq, good_end) = scan(&mut file)?;
@@ -661,6 +662,7 @@ impl Wal {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false) // 清空是紧随的 set_len(0)，不在 open 里做
             .open(&tmp)?;
         file.set_len(0)?;
         // 必须把旧一代的记录从物理上抹掉，不是只把游标拨回 0：预分配的空洞
@@ -735,6 +737,7 @@ impl Wal {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false) // 同上：长度由紧随的 set_len(0) 定
                 .open(&tmp)?;
             f.set_len(0)?;
             f
@@ -837,6 +840,7 @@ pub fn copy_range(src: &Path, from: u64, to: u64, out: &Path) -> Result<Copied> 
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false) // 归档长度由紧随的 set_len(0) 定
         .open(out)?;
     f.set_len(0)?;
     let mut c = Copied::default();
@@ -1277,9 +1281,12 @@ mod tests {
         raw[a_len..a_len + 8].copy_from_slice(&42u64.to_le_bytes());
         std::fs::write(&p, &raw).unwrap();
 
-        let e = Wal::open(&p).err().expect("open 必须把跳号当错误");
+        // `Wal` 没 impl Debug，`expect_err` 用不了，这里走 `let-else`。
+        let Err(e) = Wal::open(&p) else {
+            panic!("open 必须把跳号当错误");
+        };
         assert!(e.to_string().contains("gap"), "{e}");
-        let e = Wal::replay(&p, 0).err().expect("replay 同样不能咽下跳号");
+        let e = Wal::replay(&p, 0).expect_err("replay 同样不能咽下跳号");
         assert!(e.to_string().contains("gap"), "{e}");
     }
 

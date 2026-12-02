@@ -10,6 +10,13 @@ use crate::error::{Error, Result};
 
 pub struct W(pub Vec<u8>);
 
+/// 与 [`W::new`] 同形：预分配 64 B，够一条小 `Log` 的头部字段用完。
+impl Default for W {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl W {
     pub fn new() -> Self {
         W(Vec::with_capacity(64))

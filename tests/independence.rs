@@ -79,9 +79,9 @@ fn kernel_has_no_client_names() {
 
 /// 门 2：默认构建图的直接依赖只能是 `libc` + `thiserror`。
 ///
-/// 这是「能被任何项目引用的干净底座」的可执行定义。加新依赖要么走 optional
-/// + feature，要么就是一次需要被看见的架构决定 —— 让它在这里失败，而不是在
-/// 某个下游的 `cargo tree` 里被发现。
+/// 这是「能被任何项目引用的干净底座」的可执行定义。加新依赖要么走
+/// optional + feature，要么就是一次需要被看见的架构决定 —— 让它在这里失败，
+/// 而不是在某个下游的 `cargo tree` 里被发现。
 #[test]
 fn default_dependency_graph_is_engine_only() {
     let text = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
