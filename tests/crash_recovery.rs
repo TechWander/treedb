@@ -105,7 +105,7 @@ fn missing(srv: &Server, acked: &[(u32, String)]) -> Vec<(u32, String)> {
                     String::from_utf8_lossy(&node.name)
                 ),
                 Reply::Err { code, .. } if code == errno::ENOENT => {
-                    gone.push((v.clone(), n.clone()))
+                    gone.push((*v, n.clone()))
                 }
                 other => panic!("{n} → 意外应答 {other:?}"),
             }
@@ -468,7 +468,7 @@ fn control_plane_survives_sigkill() {
         ok(&mut c, &Op::Lookup { view: v, parent: 1, name: b"renamed-ok".to_vec() }),
         Reply::Node(_)
     ));
-    for gone_name in [&"to-be-renamed", "old-name"] {
+    for gone_name in ["to-be-renamed", "old-name"] {
         assert_eq!(
             match rep(
                 &mut c,

@@ -247,7 +247,7 @@ fn seq_watermark_survives_the_migration_and_numbering_continues() {
     let e3 = d.open();
     let st = e3.state_snapshot();
     assert!(
-        st.dentries.iter().flat_map(|(_, m)| m.keys()).any(|n| n == b"after1"),
+        st.dentries.values().flat_map(|m| m.keys()).any(|n| n == b"after1"),
         "重开后新写的那条不在了"
     );
     assert_eq!(st.nodes.len(), 5);

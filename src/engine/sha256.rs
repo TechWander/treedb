@@ -248,18 +248,18 @@ mod tests {
     /// 448/449 位那条边界：填充要么并进当前分组，要么多开一个分组。
     #[test]
     fn sha256_padding_boundary() {
-        let a: String = sha256(&vec![b'a'; 55]).iter().map(|b| format!("{b:02x}")).collect();
-        let b: String = sha256(&vec![b'a'; 56]).iter().map(|b| format!("{b:02x}")).collect();
-        let c: String = sha256(&vec![b'a'; 64]).iter().map(|b| format!("{b:02x}")).collect();
+        let a: String = sha256(&[b'a'; 55]).iter().map(|b| format!("{b:02x}")).collect();
+        let b: String = sha256(&[b'a'; 56]).iter().map(|b| format!("{b:02x}")).collect();
+        let c: String = sha256(&[b'a'; 64]).iter().map(|b| format!("{b:02x}")).collect();
         // 55/56/64 三个长度必须落进不同的填充分支，摘要互不相同；具体值由
         // 下面那条"与 55 字节逐字节喂"的一致性用例交叉验证。
         assert!(a != b && b != c && a != c, "{a} / {b} / {c}");
 
         let mut s = Sha256::new();
-        for chunk in vec![b'a'; 55].chunks(7) {
+        for chunk in [b'a'; 55].chunks(7) {
             s.update(chunk);
         }
-        assert_eq!(s.finish(), sha256(&vec![b'a'; 55]));
+        assert_eq!(s.finish(), sha256(&[b'a'; 55]));
     }
 
     /// FIPS 180-4 里那条两分组样本。
@@ -303,7 +303,7 @@ mod tests {
     /// RFC 4231 Test Case 3：密钥 20 字节，走补零那支。
     #[test]
     fn hmac_rfc4231_short_key() {
-        let got: String = hmac_sha256(&vec![0xaau8; 20], &vec![0xddu8; 50])
+        let got: String = hmac_sha256(&[0xaau8; 20], &[0xddu8; 50])
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn hmac_rfc4231_long_key() {
         let got: String = hmac_sha256(
-            &vec![0xaau8; 131],
+            &[0xaau8; 131],
             b"Test Using Larger Than Block-Size Key - Hash Key First",
         )
         .iter()
@@ -327,7 +327,7 @@ mod tests {
             got,
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
-        let got: String = hmac_sha256(&vec![0xaau8; 131], &vec![0xddu8; 50])
+        let got: String = hmac_sha256(&[0xaau8; 131], &[0xddu8; 50])
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
@@ -345,7 +345,7 @@ mod tests {
     /// "import hmac,hashlib; …"` 逐字对出来的：与本实现一致。
     #[test]
     fn hmac_key_between_digest_and_block() {
-        let got: String = hmac_sha256(&vec![0xaau8; 50], &vec![0x44u8; 50])
+        let got: String = hmac_sha256(&[0xaau8; 50], &[0x44u8; 50])
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();

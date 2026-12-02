@@ -750,9 +750,11 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
     let auth_key = cfg.auth.as_deref();
     let mut events: Vec<libc::epoll_event> = vec![unsafe { std::mem::zeroed() }; MAX_EVENTS];
     let mut buf = vec![0u8; READ_CHUNK];
-    let mut rep = Report::default();
-    rep.rec = engine.recovery();
-    rep.workers = 1;
+    let mut rep = Report {
+        rec: engine.recovery(),
+        workers: 1,
+        ..Default::default()
+    };
     let mut dirty: Vec<i32> = Vec::new();
     // Never 档的周期 sync 计时基准。必须限频：每轮都 sync 等于每轮一次 fsync，
     // 那 `Never` 就和 `Group` 一模一样了（实测两档都是 ~820 ops/s），

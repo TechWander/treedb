@@ -250,14 +250,14 @@ fn dump_then_restore_reproduces_the_directory_and_its_bytes() {
 #[test]
 fn restore_and_dump_refuse_the_two_dangerous_cases() {
     let src = Dir::new("guard-src");
-    let dumped;
+
     {
         let mut e = src.open();
         let v = mk_view(&mut e, "v");
         mk_file(&mut e, v, 1, "f");
         ok(&mut e, &Op::Checkpoint);
     }
-    dumped = dump_dir(&src.path()).expect("dump");
+    let dumped = dump_dir(&src.path()).expect("dump");
 
     // 1) 目标目录里已有别人的东西：拒绝，且不覆盖、不合并。
     let busy = Dir::new("guard-busy");

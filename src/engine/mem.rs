@@ -1609,7 +1609,7 @@ mod tests {
                 bytes: 10,
             },
         });
-        assert_eq!(s.refs.get(&b"r9".to_vec()).unwrap().count, 1);
+        assert_eq!(s.refs.get(b"r9".as_slice()).unwrap().count, 1);
     }
 
     #[test]

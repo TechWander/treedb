@@ -342,7 +342,7 @@ fn view_root_cannot_be_reached_or_removed() {
     );
     assert_eq!(getattr(&mut e, v, 1).kind, Kind::Dir, "根必须还在");
     assert_eq!(getattr(&mut e, v, 1).nlink, 3, "根 2 + 一个子目录 d2");
-    assert_eq!(dir_names(&mut e, v, 1, 0, 10).0, vec!["d2"].to_vec(), "目录里只剩改名后的 d2");
+    assert_eq!(dir_names(&mut e, v, 1, 0, 10).0, ["d2"].to_vec(), "目录里只剩改名后的 d2");
 }
 
 #[test]

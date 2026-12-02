@@ -1351,7 +1351,7 @@ mod tests {
         let c = log_payload(&put_view(b"c", 3));
         let mut w = Wal::open(&p).unwrap().0;
         w.commit(&[a.clone(), b.clone()]).unwrap(); // durable = 2
-        w.append_nodur(&[c.clone()]).unwrap(); // 已写出，未落盘
+        w.append_nodur(std::slice::from_ref(&c)).unwrap(); // 已写出，未落盘
 
         let d = w.deliver(1, u64::MAX, u32::MAX).unwrap();
         assert_eq!(d.records, vec![a, b], "未 durable 的那条不能送出去");

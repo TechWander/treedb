@@ -234,7 +234,7 @@ fn readonly_classification_matches_translate() {
     let (mut ro, mut wr) = (0usize, 0usize);
     let cs = corpus(v);
     for op in &cs {
-        let (_reply, logs) = Engine::exec_read(&st, &op);
+        let (_reply, logs) = Engine::exec_read(&st, op);
         if op.is_readonly() {
             assert!(
                 logs.is_empty(),

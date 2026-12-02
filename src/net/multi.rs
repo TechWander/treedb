@@ -1182,9 +1182,11 @@ fn committer(
     }
     epoll_set(ep, dead.fd(), false)?;
 
-    let mut rep = Report::default();
-    rep.rec = engine.recovery();
-    rep.workers = cfg.workers;
+    let mut rep = Report {
+        rec: engine.recovery(),
+        workers: cfg.workers,
+        ..Default::default()
+    };
     // 副本追平（§6.6）。`Follower` 只能在 committer 里构造：apply 需要
     // `&mut Engine`，而 `Engine` 只活在这一条线程上 —— 拿 `None` 时下面那句
     // tick 就是一次指针判空，主那侧的代码路径与改造之前逐字一致。

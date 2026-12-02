@@ -290,7 +290,7 @@ pub fn state_to_logs(s: &State) -> Vec<Log> {
         if rec.count > 0 {
             out.push(Log::PutRef {
                 data_ref: data_ref.clone(),
-                rec: rec.clone(),
+                rec: *rec,
             });
         }
     }
