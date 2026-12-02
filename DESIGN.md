@@ -5840,3 +5840,32 @@ spike 明确**没**做、也不在接入面上假装做的事 —— 一律返�
     所以这里只更正读法：今后引用这两条按 Medium / Low 计数，提交正文原文照旧。为什么不改
     那两笔的正文——改写已推送的历史需要单独明示授权，而且 rebase 会让两笔正文里的当轮实测
     读数失去可追溯的落点：提交号一变，报告、日志与提交之间的对应就得重做一遍。
+26. **仓底历史 clippy 告警一次清零**（工程卫生，2026-12-02，六笔 `chore(clippy)`，不动语义）。
+    此前各轮的口径都是「本轮改动面上零新增」，上面第 24 条还把历史告警点名留在
+    `sha256.rs`/`multi.rs`/旧 tests 那批上；这一轮把它们收完，那句读法自本笔起
+    不再成立。判据按 **(文件, 行, lint) 去重**：默认档 `cargo clippy --all-targets`
+    **64 处 → 0**，`--features postgres-compat` 档 **5 处 → 0**。上一份汇总报告记的是
+    「86 条」，那是把同一处在 lib 与 lib-test 两个编译面各报一次也算进去的原始条数
+    （本轮同一份日志的原始条数是 101），两个数说的是同一批告警。
+    六笔按 lint 家族分：分配与借用 20、算术与比较 22、事件循环控制流 8、WAL 打开
+    语义与零散 7、多参数签名 7；feature 档独有的 5 处（多参数 1 + 恒等转换 /
+    `for_kv_map` / 类型别名 / 下标循环各若干）单独一笔。真正带信息的只有两处：
+    `src/engine/wal.rs` 四个 `OpenOptions` 补 `.truncate(false)` —— 默认值没变，但
+    `Wal::open` 若真按 truncate 打开，整条日志会在启动扫描之前被清空，这一格必须
+    写死在代码里；以及 `sha256.rs` 的 update 热路径换 `as_chunks`，每块省一次 64 B
+    拷贝，FIPS 180-4 / RFC 4231 全部已知答案向量与「逐字节喂」的一致性用例照旧绿。
+    7 处 `too_many_arguments` 一律不拆参：参数表本身就是 `Node` 的字段表、worker
+    线程的装配线、`mcp_calls_buffer` 的列序，拆了要在调用点重拼；仓里此前已有 5 处
+    同 lint 的 `#[allow]`（`keys.rs:137`、`mirror.rs:109/306`、`cli/shell.rs:161`、
+    `tests/common/mod.rs:228`），这次按同一条规矩补齐并把理由写进各自的 doc 注释，
+    不用模块级 `-A` 一刀切 —— 那样连将来真的参数失控也一起盖掉了。
+    代价一条：这批用了 `div_ceil`(1.73)、`is_multiple_of`(1.87)、`as_chunks`(1.88)，
+    README.md / README.en.md / docs.html 的环境要求由「edition 2021」改成「1.88 以上」，
+    并注明这是**事实下限而非支持承诺**——仓库仍不加 `rust-version`，要不要硬拦留到
+    定版时决定。一处如实降级：`tests/concurrency.rs` 那两处所在的
+    `keystore_concurrent_create_unique` 需要 `TREEDB_PG_URI`，本机没有可连的 PG，
+    只做到编译级验证。其余全跑：默认档 `cargo test --release` **344 passed / 0 failed /
+    4 ignored**（与本笔之前逐字一致），feature 档 **380 passed / 0 failed / 14 ignored**。
+    协议、盘上格式、op 计数零改动，故不定版、不打 tag；grovefs 按 tag 依赖 treedb，
+    本笔不动任何已 pin 的构建。仓不是 rustfmt-clean（`cargo fmt --check` 836 处历史分歧），
+    本轮按文件级比对确认未新增任何分歧。
