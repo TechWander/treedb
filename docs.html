@@ -395,10 +395,10 @@ git clone &lt;repo-url&gt; treedb &amp;&amp; <span class="k">cd</span> treedb
 <span class="c"># 2. 默认档：纯引擎，依赖只有 libc + thiserror</span>
 cargo build <span class="f">--release</span>
 
-<span class="c"># 3. 跑测试（默认档 341 passed，引擎本体）</span>
+<span class="c"># 3. 跑测试（默认档 344 passed，引擎本体）</span>
 cargo test <span class="f">--release</span>
 
-<span class="c"># 4. 可选：开过渡档（PG 共享池 + SQLite 镜像），377 passed</span>
+<span class="c"># 4. 可选：开过渡档（PG 共享池 + SQLite 镜像），380 passed</span>
 cargo build <span class="f">--release</span> <span class="f">--features</span> postgres-compat
 cargo test  <span class="f">--release</span> <span class="f">--features</span> postgres-compat
 

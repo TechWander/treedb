@@ -194,6 +194,22 @@ impl RxBuf {
         Some(u32::from_le_bytes(h))
     }
 
+    /// 缓冲里是否已经躺着**一整帧**：帧头齐全，且头里声明的 payload 也已到位。
+    ///
+    /// 判定与 [`RxBuf::take_frame`] 必须同源 —— 少了 `FRAME_HDR + len` 那一条，
+    /// 「半个帧」也算数，按本文档写循环的上层（`while has_frame() { take_frame() }`）
+    /// 就会空转。
+    ///
+    /// 超上限的帧头算 `false`：那不是「一帧还没读完」，是流坏了。这里不冒充错误
+    /// 通道，坏流统一由 `take_frame` / `Client::recv` 当场报错；调用方在 `false`
+    /// 之后退回 `recv` 也能立刻拿到那个错，不会等。
+    pub fn has_frame(&self) -> bool {
+        match self.peek_len() {
+            Some(len) if len <= MAX_FRAME => self.pending() >= FRAME_HDR + len as usize,
+            _ => false,
+        }
+    }
+
     /// 直接对缓冲里的帧做迭代式解码（写侧零拷贝路径留给将来用）。
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
@@ -227,6 +243,57 @@ mod tests {
         assert!(rx.take_frame().unwrap().is_none());
         rx.extend(&f[10..]);
         assert_eq!(rx.take_frame().unwrap().unwrap().len(), 100);
+    }
+
+    /// 逐字节喂一帧：在帧尾之前的**任何**一刻都不许说「已有整帧」。
+    ///
+    /// 旧的 `Client::has_buffered` 只查「帧头齐 + 长度不超上限」，于是 4 字节头
+    /// 一到就返 true，而 `take_frame` 那时还给 `None`——按它的文档写
+    /// `while has_buffered() { take_frame() }` 的上层会原地空转。这条把两者钉成
+    /// 同源，顺带钉住「取走之后不许谎报还有货」。
+    #[test]
+    fn has_frame_only_lies_when_the_frame_is_whole() {
+        let f = encode_frame(&[42u8; 300]);
+        let mut rx = RxBuf::new();
+        // 只喂到倒数第二个字节：最后一个字节落下的那一刻帧就真齐了。
+        for i in 0..f.len() - 1 {
+            rx.extend(&f[i..i + 1]);
+            assert!(!rx.has_frame(), "第 {i} 字节后就声称有整帧（实得 {} B）", rx.pending());
+            assert!(rx.take_frame().unwrap().is_none(), "第 {i} 字节时取走了帧");
+        }
+        rx.extend(&f[f.len() - 1..]);
+        assert!(rx.has_frame());
+        assert_eq!(rx.take_frame().unwrap().unwrap().len(), 300);
+        assert!(!rx.has_frame(), "取走后 pending={}", rx.pending());
+    }
+
+    /// 背靠背多帧：按文档写的循环必须恰好吃完，既不丢帧也不剩半个帧。
+    #[test]
+    fn has_frame_counts_each_of_several_back_to_back_frames() {
+        let mut rx = RxBuf::new();
+        rx.extend(&encode_frame(b"alpha"));
+        rx.extend(&encode_frame(b"beta"));
+        let mut got = Vec::new();
+        while rx.has_frame() {
+            got.push(rx.take_frame().unwrap().unwrap());
+        }
+        assert_eq!(got, vec![b"alpha".to_vec(), b"beta".to_vec()]);
+        assert_eq!(rx.pending(), 0, "循环必须刚好吃完");
+    }
+
+    /// 超上限的帧头不是「还没读够」，是流坏了：`has_frame` 说 `false`，错误从
+    /// `take_frame` 当场拿（`oversized_frame_header_is_rejected` 钉住那一路）。
+    /// 这里要的是「别把坏流伪装成一帧」，不是「让调用方以为多读点就好」。
+    #[test]
+    fn has_frame_does_not_massage_an_oversized_header_into_a_frame() {
+        let mut rx = RxBuf::new();
+        rx.extend(&(MAX_FRAME + 1).to_le_bytes());
+        rx.extend(&[0u8; 16]);
+        assert!(!rx.has_frame());
+        assert!(
+            rx.take_frame().is_err(),
+            "坏帧头必须从 take_frame 报错，不能靠 has_frame 挡下"
+        );
     }
 
     #[test]

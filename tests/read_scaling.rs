@@ -618,7 +618,14 @@ fn conn_id_reuse_does_not_misroute_acks() {
                 other => panic!("{other:?}"),
             }
         }
-        assert!(!fresh.has_buffered(), "第 {round} 轮新任连接手里多出了上一任的答复");
+        // 零剩余字节比「没有一整帧」强：残留半截帧时 `has_buffered()` 本来
+        // 就该是 false，只靠它就会把串台看成干净。
+        assert_eq!(
+            fresh.pending_bytes(),
+            0,
+            "第 {round} 轮新任连接手里多出了上一任的答复"
+        );
+        assert!(!fresh.has_buffered());
     }
     let _ = srv.graceful_shutdown();
 }

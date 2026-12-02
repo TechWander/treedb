@@ -191,10 +191,12 @@ hash，不看这个字段，所以不影响任何构建；`v0.6.0` 是下一次�
 `Cargo.toml` 的 `version` 随它回到 `0.6.0`，两者重新对齐，此后逐版跟齐（`v0.8.0` =
 `0.8.0`、`v0.8.1` = `0.8.1`、`v0.9.0` = `0.9.0`、`v0.9.1` = `0.9.1`、`v0.10.0` = `0.10.0`）。
 
-test 现在分两档报（2026-12-01 在本轮修复后的树上实跑；上一版是 2026-11-28 在 v0.10.0
-交付的树上跑的，含 §4.5 那批记录层套件）：默认档（纯引擎）
-`cargo test --release` = **341 passed / 0 failed / 4 ignored**（134 lib（其中 36 条是 `src/cli`
-自己的单测，§5.4；本轮 lib 新增 24 条 = `record.rs` 12 + `chacha20poly1305.rs` 12）+ 8 cli +
+test 现在分两档报（2026-12-02 在本轮修复后的树上实跑；上一版 341 / 377 是 2026-12-01 在
+同一棵交付树上跑的，再上一版是 2026-11-28 在 v0.10.0 刚交付的树上跑的，含 §4.5 那批记录层
+套件）：默认档（纯引擎）
+`cargo test --release` = **344 passed / 0 failed / 4 ignored**（137 lib（其中 36 条是 `src/cli`
+自己的单测，§5.4；lib 比上一版新增 3 条 = 本轮的帧完整性判定 `has_frame_*`，§4.1；再上一轮
+新增 24 条 = `record.rs` 12 + `chacha20poly1305.rs` 12）+ 8 cli +
 38 engine_crud + 14 migrate + 22 replication + 13 net_protocol + 11 pitr + 9 read_scaling
 + 7 crash_recovery + 7 delete_storm + 5 mixed_views + 8 batch + 12 table_bulk + 8 auth
 + 5 observe
@@ -204,7 +206,7 @@ test 现在分两档报（2026-12-01 在本轮修复后的树上实跑；上一�
   两份文档的档位总数自洽，四条测试各自带注入自测）；
   另 4 条带 `#[ignore]` —— 万级连接、
 百万节点、64 MiB 快照收尾、记录层每字节测量 ——
-只手动跑，不计入 passed）；`--features postgres-compat` = **377 passed / 0 failed / 14 ignored**，多出的 36 条 = 过渡档自己的 35 条 lib 单测（本轮 `persist/mirror.rs` 再 +3）+
+只手动跑，不计入 passed）；`--features postgres-compat` = **380 passed / 0 failed / 14 ignored**，多出的 36 条 = 过渡档自己的 35 条 lib 单测（上一轮 `persist/mirror.rs` 再 +3）+
 `concurrency.rs` 里那条
 不需要 PG 的拨号用例（另有 10 条要真 PG，默认 `#[ignore]`，不计入 passed：`src/pool/shared.rs` 1 条 +
 `concurrency.rs` 6 条 + 本轮 §9 的 `control_mirror.rs` 3 条）。即 PG 只出现在
@@ -421,6 +423,17 @@ payload = tag: u16 | 字段…            （Op / Reply 各自的 tag 空间，R
   （`oversized_frame_kills_only_the_offender`）。
 - 半帧等待：`partial_frame_waits_for_more`，碎帧跨多次 `read` 也要拼完整
   （`fragmented_request_is_reassembled`）。
+- **「已经有整帧可取」与「帧头已经齐」是两件事**：`RxBuf::has_frame` 的判定与
+  `take_frame` 同源（帧头 + 头里声明的 payload 都到位才算），`Client::has_buffered`
+  只是它的转发。2026-12-02 修正前它只查「头齐 + 不超上限」，半个帧也算数，按文档
+  写 `while has_buffered() { take_frame() }` 的上层会空转。超上限的帧头算 `false` ——
+  那不是「还没读够」而是流坏了，错误只从 `take_frame` 给（上面那条超限帧）。
+  另：拿 `has_buffered` 断言「这条连接手里没有别人的答复」是错的口径（残留半截帧时
+  它本来就是 `false`），那类断言要用 `Client::pending_bytes() == 0`，
+  `conn_id_reuse_does_not_misroute_acks` 已改过去。三条回归：
+  `has_frame_only_lies_when_the_frame_is_whole`（逐字节喂，帧尾之前任何一刻都不许
+  说「有整帧」）、`has_frame_counts_each_of_several_back_to_back_frames`（按文档写的
+  循环恰好吃完、不剩半个帧）、`has_frame_does_not_massage_an_oversized_header_into_a_frame`。
 - 错误：`Reply::Err { code: u16, msg }`，`code` 就是 POSIX `errno`。
 - **帧里没有版本位**（v1 定形时就没给，现在也不能塞 —— 塞进去就把旧客户端的
   整个 payload 偏移挪了两位）。v8 起版本靠每条连接建立时的 `VersionBegin` /
@@ -4216,7 +4229,7 @@ check-then-use 窗口：旧写法「`bind :0` 拿号 → `drop` → 交给服务
 
 | 目标 | 数量 | 覆盖 |
 |------|------|------|
-| `--lib` | **134**（+35 属 `postgres-compat`） | codec round-trip（全 tag：45 op / 24 reply）、**fetch 应答的两条长度/计数上限在 decode 处兼得**（`fetch_reply_bounds_are_enforced_on_decode`，§6.6）、**`Log` 全变体 round-trip**、**握手三条 op / 两条握手 reply 的定长字段少一个字节都拒**（`handshake_fixed_fields_reject_wrong_length`，§4.4）、**自写 SHA-256/HMAC 的已知向量 10 条**（FIPS 180-4 与 RFC 4231 逐条对表 + `ct_eq` 长度严格，`src/engine/sha256.rs`）、**`Key::load` 收哪三种形状拒哪三种**（`key_load_is_strict`：32 原始字节**一个字节都不剔**、hex 档忽略尾随换行、全空白与全零拒 —— 那条「不剔」是拿真密钥踩出来的，随机密钥末位正好是 ASCII 空白的概率是 1/64，§4.4）、**`Gate` 的五档进度、错版本 fail-closed 与双向 MAC**（`gate_gates`、`gate_without_key_is_open`、`gate_rejects_a_protocol_mismatch`、`macs_are_directional_and_nonce_bound`、`key_debug_does_not_leak_bytes`）、CRC 已知向量、**slicing-by-8 与逐字节参考实现的对拍（0..=4096 字节全长度 + 分段喂，§6.6「主侧的账」）**、碎帧/超长帧、WAL 帧与截断重放、**预分配空洞重开**（`prealloc_padding_reopens_cleanly`）、**大批次不跳写**（`huge_batch_writes_every_record`）、**交付只到 durable 水位**（`deliver_stops_at_the_durable_watermark_not_the_logical_end`，§6.6 第一条口径）、**hint 命中与退回全扫**（`deliver_streams_forward_with_the_returned_hint` / `deliver_ignores_a_stale_or_absent_hint_and_still_lands_right`）、**跨滑动窗口不丢记录**、**max_bytes 是软上限**（至少给一条 + 逐轮恰好吃完整批）、**上一代快照只多一段计数且逐字节可对**（`legacy_snapshot_is_readable_only_by_the_migration_entry`，§6.5 的前提）、**四张已删表非空就拒迁**（`legacy_snapshot_with_control_plane_rows_is_refused`）、**已删的控制面 tag 落到 `unknown`**（`removed_control_plane_tags_are_unknown`，§4.1 的「不回收」）、**seq 跳号硬错**、状态快照保留 node key、**两层 dentry 与 kind 冗余过快照不坏**（`dentries_are_two_level_and_kind_survives_snapshot`，§7.10）、**通用表行与索引过快照不坏**（`generic_tables_keep_rows_and_rebuild_indexes`，§5.1）、缓冲压缩、租约过期边界、**快照收尾只切割水位以下的记录**（`truncate_before_drops_the_covered_prefix_and_keeps_the_tail`，§8 第 7 条）、**dump 容器的四条自测**（全域往返逐字段相等、容器头独占两个 `next_*`、编解码字节稳定且 CRC 拓坏必拒、未知容器版本点名拒，§6.9）、`default_workers` 上下界、**自适应块长五条**（`net::replicate::tests`：拿不满/浅滞后→配置值、深滞后逐级翻倍并封顶、配置值即上限、以及「恒在 [floor, WAL_FETCH_MAX]」的不变量）、**跨缓冲的大记录过一遍裁剪与扫描**（`records_larger_than_the_copy_buffer_survive_compaction_and_scan`，§8 第 7 条②） |
+| `--lib` | **137**（+35 属 `postgres-compat`） | codec round-trip（全 tag：45 op / 24 reply）、**fetch 应答的两条长度/计数上限在 decode 处兼得**（`fetch_reply_bounds_are_enforced_on_decode`，§6.6）、**`Log` 全变体 round-trip**、**握手三条 op / 两条握手 reply 的定长字段少一个字节都拒**（`handshake_fixed_fields_reject_wrong_length`，§4.4）、**自写 SHA-256/HMAC 的已知向量 10 条**（FIPS 180-4 与 RFC 4231 逐条对表 + `ct_eq` 长度严格，`src/engine/sha256.rs`）、**`Key::load` 收哪三种形状拒哪三种**（`key_load_is_strict`：32 原始字节**一个字节都不剔**、hex 档忽略尾随换行、全空白与全零拒 —— 那条「不剔」是拿真密钥踩出来的，随机密钥末位正好是 ASCII 空白的概率是 1/64，§4.4）、**`Gate` 的五档进度、错版本 fail-closed 与双向 MAC**（`gate_gates`、`gate_without_key_is_open`、`gate_rejects_a_protocol_mismatch`、`macs_are_directional_and_nonce_bound`、`key_debug_does_not_leak_bytes`）、CRC 已知向量、**slicing-by-8 与逐字节参考实现的对拍（0..=4096 字节全长度 + 分段喂，§6.6「主侧的账」）**、碎帧/超长帧、WAL 帧与截断重放、**预分配空洞重开**（`prealloc_padding_reopens_cleanly`）、**大批次不跳写**（`huge_batch_writes_every_record`）、**交付只到 durable 水位**（`deliver_stops_at_the_durable_watermark_not_the_logical_end`，§6.6 第一条口径）、**hint 命中与退回全扫**（`deliver_streams_forward_with_the_returned_hint` / `deliver_ignores_a_stale_or_absent_hint_and_still_lands_right`）、**跨滑动窗口不丢记录**、**max_bytes 是软上限**（至少给一条 + 逐轮恰好吃完整批）、**上一代快照只多一段计数且逐字节可对**（`legacy_snapshot_is_readable_only_by_the_migration_entry`，§6.5 的前提）、**四张已删表非空就拒迁**（`legacy_snapshot_with_control_plane_rows_is_refused`）、**已删的控制面 tag 落到 `unknown`**（`removed_control_plane_tags_are_unknown`，§4.1 的「不回收」）、**seq 跳号硬错**、状态快照保留 node key、**两层 dentry 与 kind 冗余过快照不坏**（`dentries_are_two_level_and_kind_survives_snapshot`，§7.10）、**通用表行与索引过快照不坏**（`generic_tables_keep_rows_and_rebuild_indexes`，§5.1）、缓冲压缩、租约过期边界、**快照收尾只切割水位以下的记录**（`truncate_before_drops_the_covered_prefix_and_keeps_the_tail`，§8 第 7 条）、**dump 容器的四条自测**（全域往返逐字段相等、容器头独占两个 `next_*`、编解码字节稳定且 CRC 拓坏必拒、未知容器版本点名拒，§6.9）、`default_workers` 上下界、**自适应块长五条**（`net::replicate::tests`：拿不满/浅滞后→配置值、深滞后逐级翻倍并封顶、配置值即上限、以及「恒在 [floor, WAL_FETCH_MAX]」的不变量）、**跨缓冲的大记录过一遍裁剪与扫描**（`records_larger_than_the_copy_buffer_survive_compaction_and_scan`，§8 第 7 条②）、**整帧判定与 `take_frame` 同源**（`has_frame_*` 三条，§4.1） |
 | `tests/engine_crud.rs` | **38** | §5.2 全部 POSIX 语义（含 GC 线索、NOREPLACE 与硬链接）+ checkpoint 后重开 + 坏尾截断；v0.5.0 新增 3 条硬链接：多名字共享 inode 与字节（含 `drop` 后重开仍是 `nlink = 2`）、五种拒绝各报对应 errno 且不动票数、覆盖其中一个名字只减一票；再往前新增 6 条：4 条盖通用表（表形状校验与表名回收、行写边界/约束/CAS/flags、主键与索引列游标翻页、表状态过 checkpoint+重开），1 条盖 `ReadDirPlus` 与 `ReadDir`+`Getattr` 逐字段对齐，1 条盖 `Stats` 新字段；2026-11-20 又加 2 条：`a_data_dir_refuses_a_second_engine`（同一个目录开第二个引擎必须被拒，且 `drop` 后立刻可开）、`unlink_and_rmdir_report_enotdir_for_a_non_dir_parent`（§5.2 的 `ENOTDIR` 口径）；2026-11-21 又加 2 条旁路快照：`background_snapshot_costs_a_dispatch_not_a_pause`（派工 37.5 µs vs 停轮 23.2 ms @ 20 000 节点，且取水位之后的尾巴必须活过 `truncate_before`）、`explicit_checkpoint_drains_the_background_one_first`（同步 checkpoint 先收掉在编那份，不许两份抢同一个 `.tmp`）；2026-11-23 又加 3 条过期租约回收（§8 第 17 条）：`expired_leases_are_reclaimed_and_stay_gone_after_restart`（只删过期那把、永久锁与未到期锁不动、`DelLock` 进了 WAL，重开不复活）、`the_lock_sweep_walks_the_table_in_batches_and_terminates`（2 148 条锁、每轮 ≤ 1 024，四轮内扫完且能收尾）、`the_lock_sweep_never_writes_on_a_replica`（副本返回 `(0,0)`、`seq` 不动、行还在）；2026-12-01 再加 2 条：防环深度（审查 H3）`cycle_guard_reaches_past_the_old_64_hop_budget`（把目录移进自己第 200 跳的后代仍要 `EINVAL` 且现场不受损 —— 旧实现只上溯 64 跳、预算耗尽就返回「不在子树内」，是 fail-open）；覆盖目录时的 nlink 记账（审查 M9）`rename_over_an_existing_dir_fixes_the_parents_nlink`（用一个目录盖掉另一个空目录，被盖那行要 `DelNode`，于是新父同时收到「搬入 +1」与「少一个子目录 -1」：跨父覆盖要净额 0、同目录内覆盖要 -1，旧实现只记了 +1 那一票，两种形状分别虚高 1 与根本不动 —— 而 nlink 是目录子项数的唯一口径） |
 | `tests/net_protocol.rs` | **13** | TCP 端到端：CRUD、碎帧、pipeline 保序、并发连接不串扰、超长帧只杀违规者、大回包流式读完、`--stats`/`--checkpoint`/`--shutdown`（含两个磁盘长度与协议版本）、优雅停服后同地址立刻重绑、**通用表 + readdirplus 走 TCP**（1000 行 pipeline、错误帧经网络回真实 errno、8 KiB 收缓冲下大应答完整接回）、**过期租约由服务端周期回收**（`--lock-sweep-ms 50` 下 `Stats.locks` 自己从 2 降到 1，客户端一个 op 都不发，永久锁不动）；2026-12-01 加 1 条批内控制边界（审查 C2）：`explicit_checkpoint_midbatch_delivers_every_ack_in_order`（`workers=8` + `--flush-pipeline` 下把 `[写…, Checkpoint]` 挤进同一批，应答帧数必须齐且逐帧与自己的 op 对号 —— 旧实现少登记那一段，边界前的 ack 随 `mem::take` 被搬走或按陈旧下标取到别人的帧） |
 | `tests/dump_restore.rs` | **4** | §6.9 的目录级闭环：真造一份「每张表都有内容」的状态（视图/目录/文件/硬链接/符号链接/锁/引用/两张表与行）→ 同步 checkpoint → 再写两条尾巴 → `dump_dir` → 落文件读回 → 导进新目录 → `Engine::open` 重开逐字段相等、`snap_seq == dump.seq`、`wal_records == 0`；**再从目标目录导一次比字节**（确定性）；第二条钉拒绝路径（非空目标拒且一个字节不动、空目录可导、服务在跑时 dump 被锁拒且释放后可导）；第三条钉零票引用不进 dump、`Kind` 与冗余 `Dent::kind` 过重建不变；第四条起**真进程**钉两个命令的退出码契约（0 完成 / 1 拒绝且不动字节 / 2 参数不全，含改一个字节后的 CRC 拒收与「锁解除后立即可导」） |

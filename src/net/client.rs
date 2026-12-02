@@ -6,7 +6,7 @@
 //! 这是压满服务端 group commit 的正确姿势。
 
 use crate::engine::codec::Rd;
-use crate::engine::{encode_frame, Op, Reply, RxBuf, FRAME_HDR, MAX_FRAME};
+use crate::engine::{encode_frame, Op, Reply, RxBuf};
 use crate::error::{Error, Result};
 use crate::net::auth::{self, Key};
 use crate::net::record::Session;
@@ -245,9 +245,20 @@ impl Client {
         }
     }
 
-    /// 交给上层做「一次读多帧」时使用：缓冲里是否已有完整帧。
+    /// 交给上层做「一次读多帧」时使用：缓冲里是否已有一整帧可直接取走。
+    ///
+    /// 判定完全委托 [`RxBuf::has_frame`]，因为「取走得不需要再读」这件事只有缓冲
+    /// 自己说了算：帧头齐了不等于帧齐了，`recv` 拿到半个帧只会接着读。
     pub fn has_buffered(&self) -> bool {
-        self.rx.pending() >= FRAME_HDR && self.rx.peek_len().map(|l| l <= MAX_FRAME).unwrap_or(false)
+        self.rx.has_frame()
+    }
+
+    /// 缓冲里还剩多少**没被取走**的字节（密文连接上是已解密的明文）。
+    ///
+    /// 比 [`Client::has_buffered`] 适合做「这条连接不该持有别人的应答」那一类
+    /// 断言：半截帧、多出来的一个字节都是错，只是还不足以被当成一整帧。
+    pub fn pending_bytes(&self) -> usize {
+        self.rx.pending()
     }
 }
 
