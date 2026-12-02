@@ -81,7 +81,7 @@ fn print_stats(addr: &str, key: Option<&Key>, prometheus: bool) -> Result<(), St
             println!(
                 "ops        = {} (writes {}, syncs {}, avg fsync {} us)",
                 s.ops_total, s.writes_total, s.syncs_total,
-                if s.syncs_total > 0 { s.sync_us_total / s.syncs_total } else { 0 }
+                s.sync_us_total.checked_div(s.syncs_total).unwrap_or(0)
             );
             println!("checkpoints= {}", s.checkpoints);
             // 只在副本上打印：主那边这几个数永远是 0，多打几行只会让运维

@@ -200,7 +200,7 @@ fn dump_then_restore_reproduces_the_directory_and_its_bytes() {
 
     let dumped = dump_dir(&src.path()).expect("dump");
     assert_eq!(dumped.seq, durable, "水位必须等于磁盘上最后一条日志的 seq");
-    assert!(dumped.logs.len() > 0);
+    assert!(!dumped.logs.is_empty());
 
     // 落成文件再读回：容器自身的 encode/decode 也要过一遍。
     let f = src.root().join("grove.dump");

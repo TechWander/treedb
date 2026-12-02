@@ -131,7 +131,7 @@ struct Ran {
 /// 同一个 pipeline 就是有序的；把它们切成两批就未必。
 fn run_groups(addr: &str, vids: &[u32], w: u64, nonce: u64, total: u64, conns: usize) -> Ran {
     let nviews = vids.len();
-    let per = (total as usize + conns - 1) / conns;
+    let per = (total as usize).div_ceil(conns);
     let mut handles = Vec::with_capacity(conns);
     for k in 0..conns {
         let a = addr.to_string();
@@ -190,7 +190,7 @@ fn run_groups(addr: &str, vids: &[u32], w: u64, nonce: u64, total: u64, conns: u
                     }
                     Err(e) => {
                         eprintln!("pipeline: {e}");
-                        out.errs += (end - g) as u64;
+                        out.errs += end - g;
                     }
                 }
                 g = end;

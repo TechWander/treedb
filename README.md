@@ -100,7 +100,7 @@ flowchart LR
 
 ## Quick Start
 
-要求：Rust 工具链（edition 2021）。默认构建不需要 PostgreSQL 或 SQLite。
+要求：Rust 1.88 以上的工具链（edition 2021）。默认构建不需要 PostgreSQL 或 SQLite。
 
 ### 1. 安装
 

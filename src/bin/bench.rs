@@ -451,7 +451,7 @@ fn run_churn_phases(
                 let (mut done, mut reported, mut errs) = (0u64, 0u64, 0u64);
                 for ops in phases {
                     barrier.wait();
-                    let per = (ops.len() + active - 1) / active;
+                    let per = ops.len().div_ceil(active);
                     let mut i = (k * per).min(ops.len());
                     let hi = (i + per).min(ops.len());
                     while i < hi {
@@ -1067,7 +1067,7 @@ fn run_mixed_views(args: &Args) {
         eprintln!("mvmix 需要 --views >= 1 且 --rows >= 1（先跑 --bulk mvseed）");
         std::process::exit(2);
     }
-    if pipe == 0 || pipe % MIX_GROUP_OPS != 0 {
+    if pipe == 0 || !pipe.is_multiple_of(MIX_GROUP_OPS) {
         eprintln!("mvmix 的 --pipeline 必须是 {MIX_GROUP_OPS} 的倍数 —— 一组五个 op 不能被切进两批");
         std::process::exit(2);
     }
@@ -1088,7 +1088,7 @@ fn run_mixed_views(args: &Args) {
     let want_end = w <= 20;
     let next = Arc::new(AtomicU64::new(0));
     let touched: Arc<Vec<AtomicU64>> =
-        Arc::new((0..(nviews + 63) / 64).map(|_| AtomicU64::new(0)).collect());
+        Arc::new((0..nviews.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
     let window = Duration::from_secs(args.secs.max(1));
     let mut peak = BulkPeak::default();
     peak.observe(&s0);
@@ -1342,7 +1342,7 @@ fn run_posix_delete(args: &Args) {
     let total = 2 * n;
     let conns = args.conns.max(1).min(total.max(1) as usize);
     let pipe = args.pipeline.max(1);
-    let per = (total as usize + conns - 1) / conns;
+    let per = (total as usize).div_ceil(conns);
     let mut peak = BulkPeak::default();
     peak.observe(&s0);
     let mut sampler = start_bulk_sampler(args);
@@ -1669,7 +1669,7 @@ fn run_bulk(args: &Args) {
     } else {
         ops.len()
     };
-    let per = (total + conns - 1) / conns;
+    let per = total.div_ceil(conns);
     let ops = std::sync::Arc::new(ops);
     // `rename` 只有一条 op：多开连接等于让七条线程去抢一个空区间。
     let conns = conns.min(total.max(1));
@@ -2388,7 +2388,7 @@ fn build(
             // 保证。所以报告的 ops/s 是 **put+del 之和**，配对速率是它的一半。
             "rowchurn" => {
                 let key = format!("c{nonce}-{t}-{}", s / 2).into_bytes();
-                if s % 2 == 0 {
+                if s.is_multiple_of(2) {
                     Op::RowPut {
                         table: row_table().to_vec(),
                         key,

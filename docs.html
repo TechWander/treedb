@@ -377,7 +377,7 @@
 <table>
 <thead><tr><th>项</th><th>要求</th><th>说明</th></tr></thead>
 <tbody>
-<tr><td>Rust 工具链</td><td>稳定版，支持 edition 2021</td><td>仓库没有 <code>rust-version</code> 下限声明，也没有 <code>rust-toolchain.toml</code>；用当前 stable 即可</td></tr>
+<tr><td>Rust 工具链</td><td>稳定版 1.88 以上（edition 2021）</td><td>事实下限，不是承诺：引擎与台架用了 <code>div_ceil</code>（1.73）、<code>is_multiple_of</code>（1.87）、<code>as_chunks</code>（1.88）这几个 std 助手。仓库仍然没有 <code>rust-version</code> 声明，也没有 <code>rust-toolchain.toml</code>；用当前 stable 即可</td></tr>
 <tr><td>运行时依赖</td><td class="yes">仅 <code>libc</code> + <code>thiserror</code></td><td>无 C 库、无 OpenSSL、无 protobuf、无异步运行时（不用 tokio）</td></tr>
 <tr><td>可选依赖（7 个）</td><td>只在 <code>postgres-compat</code> 下进入构建图</td><td><code>postgres</code> / <code>rusqlite</code>(bundled) / <code>parking_lot</code> / <code>uuid</code> / <code>sha2</code> / <code>chrono</code> / <code>tracing</code></td></tr>
 <tr><td>构建时 C 编译器</td><td>默认档不需要</td><td>开 <code>postgres-compat</code> 时 <code>rusqlite</code> 用 <code>bundled</code>，需要 <code>cc</code></td></tr>

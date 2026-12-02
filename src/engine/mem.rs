@@ -1107,7 +1107,7 @@ impl State {
     pub fn dir_empty(&self, view: ViewId, parent: Ino) -> bool {
         self.dentries
             .get(&(view, parent))
-            .map_or(true, |m| m.is_empty())
+            .is_none_or(|m| m.is_empty())
     }
 
     /// 零分配 dentry 查找：内层 `BTreeMap<Vec<u8>, _>` 可以拿 `&[u8]` 借位查。
@@ -1700,7 +1700,7 @@ mod tests {
             vec![b"b".to_vec(), b"c".to_vec()]
         );
         assert!(s.read_dir(1, 1, b"c", 10).is_empty());
-        assert!(s.dir_empty(1, 2) == false);
+        assert!(!s.dir_empty(1, 2));
         assert!(s.dir_empty(1, 3));
     }
 

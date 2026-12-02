@@ -714,7 +714,7 @@ pub fn serve(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicUsize) -> Resul
 /// 两条事件循环共用（单线程直接调、多 worker 从 `multi` 里调）：
 /// 拒绝的日志格式不该因为 `--workers` 不同而不同。
 pub(crate) fn note_refusal(total: u64, max_conn: usize) {
-    if total == 1 || total % 1000 == 0 {
+    if total == 1 || total.is_multiple_of(1000) {
         eprintln!("treedb: refused connection #{total} (--max-conn {max_conn} is full)");
     }
 }
@@ -1048,11 +1048,7 @@ pub(crate) fn serve_single(cfg: &ServerConfig, stop: &AtomicBool, live: &AtomicU
     rep.writes = s.writes_total;
     rep.syncs = s.syncs_total;
     rep.checkpoints = s.checkpoints;
-    rep.avg_sync_us = if s.syncs_total > 0 {
-        s.sync_us_total / s.syncs_total
-    } else {
-        0
-    };
+    rep.avg_sync_us = s.sync_us_total.checked_div(s.syncs_total).unwrap_or(0);
     rep.replica = s.replica;
     rep.replica_applied = s.replica_applied;
     rep.replica_lag = s.replica_lag;

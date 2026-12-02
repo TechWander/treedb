@@ -100,7 +100,7 @@ The numbers below come from [DESIGN.md](DESIGN.md) §7.13 and [benches/results/f
 
 ## Quick Start
 
-Requirements: a Rust toolchain with edition 2021 support. The default build does not need PostgreSQL or SQLite.
+Requirements: a Rust toolchain at 1.88 or newer (edition 2021). The default build does not need PostgreSQL or SQLite.
 
 ### 1. Install
 

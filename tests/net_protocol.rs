@@ -655,7 +655,7 @@ fn generic_table_and_readdir_plus_over_tcp() {
     let val = |k: usize| Op::RowPut {
         table: b"t".to_vec(),
         key: format!("k{k:05}").into_bytes(),
-        cols: vec![format!("a{k:05}").into_bytes(), if k % 2 == 0 { b"even".to_vec() } else { b"odd".to_vec() }],
+        cols: vec![format!("a{k:05}").into_bytes(), if k.is_multiple_of(2) { b"even".to_vec() } else { b"odd".to_vec() }],
         flags: 0,
         cond_col: COND_NONE,
         cond_val: Vec::new(),
@@ -897,7 +897,7 @@ fn explicit_checkpoint_midbatch_delivers_every_ack_in_order() {
         s2.seq
     );
     assert!(
-        s2.checkpoints >= before.checkpoints + 1,
+        s2.checkpoints > before.checkpoints,
         "最后一次显式 Checkpoint 没计数：{} → {}",
         before.checkpoints,
         s2.checkpoints

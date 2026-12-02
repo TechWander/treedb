@@ -213,7 +213,7 @@ fn primary_writes_converge_at_the_replica() {
     let p = converge(&mut f, &mut eng, &srv.log_text());
     assert!(!p.downloading, "converged副本不该还在下载快照");
     assert_eq!(p.lag, 0);
-    assert_eq!(p.connected, true);
+    assert!(p.connected);
     // 41 个写 op（40 个 Create + 1 个 Mkdir）+ CreateView = 42 条日志，
     // 但一条 op 可能落不止一条记录，所以这里只断言下界。
     assert!(p.applied >= 42, "applied = {}，至少该有 42 条", p.applied);
@@ -373,7 +373,7 @@ fn the_replica_keeps_answering_reads_after_the_primary_dies() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(errs > 0, "连不上主要能被 `replica_errors` 看见，got {errs}");
-    assert_eq!(f.progress(&mut eng).connected, false, "断线后不该谎报已连接");
+    assert!(!f.progress(&mut eng).connected, "断线后不该谎报已连接");
 
     // 已有的状态照旧可答读，且就是主死前那一份。
     assert_eq!(lookup(&mut eng, vid, "f5").ino, before);

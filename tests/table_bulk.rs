@@ -461,7 +461,7 @@ fn bulk_logs_replay_idempotently() {
     s.apply(&rn);
     let renamed = s.clone();
     assert_eq!(s.tables[b("kv2").as_slice()].id, 1);
-    assert!(s.tables.get(b("kv").as_slice()).is_none());
+    assert!(!s.tables.contains_key(b("kv").as_slice()));
     s.apply(&rn);
     assert_eq!(s, renamed, "改名重放第二次必须等价于一次");
 
@@ -506,7 +506,7 @@ fn table_rename_keeps_the_id_and_cascades_the_replaced_table() {
     let s = e.state_snapshot();
     assert_eq!(footprint(&s), (1, 5, 10), "只剩一张表五行；被顶掉那六行必须级联走干净");
     assert_eq!(s.tables[b("new").as_slice()].id, old_id, "id 不随名字换");
-    assert!(s.tables.get(b("old").as_slice()).is_none());
+    assert!(!s.tables.contains_key(b("old").as_slice()));
     assert!(!s.table_by_id.contains_key(&new_id), "被顶掉那张表不能留 id 映射");
     assert_eq!(s.table_by_id[&old_id], b("new"));
 

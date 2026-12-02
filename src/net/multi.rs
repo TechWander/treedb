@@ -1335,11 +1335,7 @@ fn committer(
     rep.writes = s.writes_total;
     rep.syncs = s.syncs_total;
     rep.checkpoints = s.checkpoints;
-    rep.avg_sync_us = if s.syncs_total > 0 {
-        s.sync_us_total / s.syncs_total
-    } else {
-        0
-    };
+    rep.avg_sync_us = s.sync_us_total.checked_div(s.syncs_total).unwrap_or(0);
     rep.replica = s.replica;
     rep.replica_applied = s.replica_applied;
     rep.replica_lag = s.replica_lag;
