@@ -420,7 +420,7 @@ impl<'c> Tx<'c> {
             .raw()
             .execute(sql, params)
             .map_err(|e| Error::Pg(e.to_string()))?;
-        Ok(n as u64)
+        Ok(n)
     }
 
     /// 查询返回行集。
@@ -555,7 +555,7 @@ impl SharedPoolManager {
     pub fn reap_all(&self) -> usize {
         let pools = self.pools.read();
         let mut n = 0;
-        for (_k, p) in pools.iter() {
+        for p in pools.values() {
             n += p.reap();
         }
         n

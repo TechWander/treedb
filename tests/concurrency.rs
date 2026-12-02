@@ -377,13 +377,14 @@ fn keystore_concurrent_create_unique() {
         g.commit().expect("cleanup commit");
     }
 
+    // 每个线程建出来的一对 `(key id, secret)`；还没建出来时是 `None`。
+    type Rec = Arc<std::sync::Mutex<Option<(String, String)>>>;
     let n = 32usize;
     let mut hs = Vec::with_capacity(n);
-    let mut records: Vec<Arc<std::sync::Mutex<Option<(String, String)>>>> =
-        (0..n).map(|_| Arc::new(std::sync::Mutex::new(None))).collect();
-    for i in 0..n {
+    let records: Vec<Rec> = (0..n).map(|_| Arc::new(std::sync::Mutex::new(None))).collect();
+    for (i, slot) in records.iter().enumerate() {
         let store = Arc::clone(&store);
-        let rec = Arc::clone(&records[i]);
+        let rec = Arc::clone(slot);
         let label = format!("{prefix}{i}");
         hs.push(std::thread::spawn(move || {
             let r = store
