@@ -33,3 +33,6 @@ __pycache__/
 
 # grovefs_pin_ab.sh 的隔离构建目录（旧 pin 的引擎二进制）
 /.pinab
+
+# 发布工具链生成的跨平台 tarball（仅用于 GitHub Release 上传，不入库）
+/.release-*
