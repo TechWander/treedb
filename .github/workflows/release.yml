@@ -3,14 +3,26 @@ name: Release
 # Build multi-architecture Linux binaries and publish them as a GitHub
 # Release. Triggered by pushing a version tag (e.g. v2.0.0). The default
 # feature set is pure Rust (libc + thiserror only), so every target
-# cross-compiles cleanly; ARM *static* (musl) targets are built via `cross`
-# because they need a musl C cross-toolchain that is not available on
-# typical x86_64 build hosts.
+# cross-compiles cleanly.
+#
+# The gnu targets go through `cargo-zigbuild` with an explicit glibc floor:
+# a plain `cargo build` on the runner would inherit the runner's own glibc
+# (2.34-era) and silently ship binaries that fail on older distros with
+# "GLIBC_2.32 not found". `cross` is only needed for the ARM *static* (musl)
+# targets, which pull a musl C cross-toolchain we do not have on the host.
+# Every gnu build is then gated on the floor actually holding, so a linker
+# that quietly stops taking effect fails loudly instead of shipping.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
 
 permissions:
   contents: write
@@ -19,31 +31,38 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             archtag: linux-x86_64-gnu
-            use_cross: false
-          - target: x86_64-unknown-linux-musl
-            archtag: linux-x86_64-musl
-            use_cross: false
+            build_kind: zigbuild
+            glibc_floor: "2.28"
           - target: aarch64-unknown-linux-gnu
             archtag: linux-aarch64-gnu
-            use_cross: true
-          - target: aarch64-unknown-linux-musl
-            archtag: linux-aarch64-musl
-            use_cross: true
+            build_kind: zigbuild
+            glibc_floor: "2.28"
           - target: armv7-unknown-linux-gnueabihf
             archtag: linux-armv7-gnueabihf
-            use_cross: true
+            glibc_floor: "2.28"
+            build_kind: zigbuild
+          - target: x86_64-unknown-linux-musl
+            archtag: linux-x86_64-musl
+            build_kind: native
+          - target: aarch64-unknown-linux-musl
+            archtag: linux-aarch64-musl
+            build_kind: cross
           - target: armv7-unknown-linux-musleabihf
             archtag: linux-armv7-musleabihf
-            use_cross: true
+            build_kind: cross
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,15 +83,45 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install cross
-        if: matrix.use_cross
+        if: matrix.build_kind == 'cross'
         run: cargo install cross --git https://github.com/cross-rs/cross --locked
+
+      - name: Install zig
+        if: matrix.build_kind == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        if: matrix.build_kind == 'zigbuild'
+        uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Build
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
+          set -euo pipefail
+          case "${{ matrix.build_kind }}" in
+            zigbuild) cargo zigbuild --release --target "${{ matrix.target }}.${{ matrix.glibc_floor }}" ;;
+            cross)    cross build --release --target "${{ matrix.target }}" ;;
+            *)        cargo build --release --target "${{ matrix.target }}" ;;
+          esac
+
+      # The whole point of routing gnu targets through zig is the floor; if the
+      # zig linker stopped taking effect (a stray `linker =` in .cargo/config.toml,
+      # a cc crate overriding it), the binary would still build fine and simply
+      # demand the runner's glibc. Assert the floor instead of trusting it.
+      - name: Verify the glibc floor holds
+        if: matrix.build_kind == 'zigbuild'
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/treedb-server"
+          FLOOR="${{ matrix.glibc_floor }}"
+          REQ="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
+          test -n "$REQ" || { echo "::error::no GLIBC_* symbols in $BIN — not a gnu build?"; exit 1; }
+          echo "declared floor: GLIBC_$FLOOR   binary demands up to: GLIBC_$REQ"
+          TOP="$(printf '%s\n%s\n' "$REQ" "$FLOOR" | sort -V | tail -1)"
+          if [ "$TOP" != "$FLOOR" ]; then
+            echo "::error::$BIN requires GLIBC_$REQ, above the declared floor $FLOOR: the zig linker did not take effect"
+            exit 1
           fi
 
       - name: Package
@@ -97,6 +146,8 @@ jobs:
     name: publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -115,11 +166,12 @@ jobs:
       - name: Create / update Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           files: |
             out/*.tar.gz
             out/SHA256SUMS.txt
           body: |
-            ## TreeDB ${{ github.ref_name }}
+            ## TreeDB ${{ env.TAG }}
 
             TreeDB is a high-performance, self-contained metadata storage engine
             written in pure Rust (default build depends only on `libc` and
@@ -145,12 +197,16 @@ jobs:
 
             | file | architecture | libc |
             |------|--------------|------|
-            | `*-linux-x86_64-gnu` | AMD64 | glibc |
+            | `*-linux-x86_64-gnu` | AMD64 | glibc >= 2.28 |
+            | `*-linux-aarch64-gnu` | ARM64 | glibc >= 2.28 |
+            | `*-linux-armv7-gnueabihf` | ARM32 hf | glibc >= 2.28 |
             | `*-linux-x86_64-musl` | AMD64 | static musl |
-            | `*-linux-aarch64-gnu` | ARM64 | glibc |
             | `*-linux-aarch64-musl` | ARM64 | static musl |
-            | `*-linux-armv7-gnueabihf` | ARM32 hf | glibc |
             | `*-linux-armv7-musleabihf` | ARM32 hf | static musl |
+
+            The gnu builds are linked against a 2.28 glibc floor (Debian 10 /
+            RHEL 8 / Ubuntu 18.04 era) and CI asserts that floor holds; the musl
+            builds are fully static and need nothing from the host.
 
             Verify with `sha256sum -c SHA256SUMS.txt`.
 
