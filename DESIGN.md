@@ -5869,3 +5869,12 @@ spike 明确**没**做、也不在接入面上假装做的事 —— 一律返�
     协议、盘上格式、op 计数零改动，故不定版、不打 tag；grovefs 按 tag 依赖 treedb，
     本笔不动任何已 pin 的构建。仓不是 rustfmt-clean（`cargo fmt --check` 836 处历史分歧），
     本轮按文件级比对确认未新增任何分歧。
+27. **仓库根补 `LICENSE` 文件**（许可面，2026-12-03）。`Cargo.toml:6` 从第一版就写着
+    `license = "Apache-2.0"`，README 双语版也有徽章和 License 小节，但仓里从来没有许可正文
+    文件——声称与入库面不符，下游从仓库装包的人拿不到条款全文。补的文件与同组织的
+    grovefs / grovefs-client 两仓的 `LICENSE` 逐字节一致（`diff -q` 核过，201 行、九节齐全），
+    附录版权行沿用既有的 `Copyright 2026 The GroveFS Authors`，不另起一套署名。README.md /
+    README.en.md 的 License 小节和 docs.html 页脚同时改为指根目录 `LICENSE`。源码文件不加
+    逐文件许可头：三个仓都是既有惯例，Apache-2.0 也不要求。不定版、不打 tag——不动协议、
+    盘上格式与代码，grovefs 按 tag 依赖 treedb，本笔不影响任何已 pin 的构建，下一个定版
+    tag 自然带上。

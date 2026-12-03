@@ -282,4 +282,4 @@ The default dependency gate is enforced by [tests/independence.rs](tests/indepen
 
 ## License
 
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0); the full text is in the repository-root [`LICENSE`](LICENSE) file.

@@ -281,4 +281,4 @@ cargo test --release --features postgres-compat        # 380 passed / 0 failed /
 
 ## License
 
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)。
+[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)，完整文本见仓库根目录的 [`LICENSE`](LICENSE)。
