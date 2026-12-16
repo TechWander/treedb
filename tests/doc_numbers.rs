@@ -1,6 +1,7 @@
 //! 文档里的 op / Reply / 协议 / 包版本数字 ↔ 代码常量。
 //!
-//! 报告 Low 4.4（维度 4）。这类数字散在 `docs.html`、`DESIGN.md`、`README.md` 三处
+//! 报告 Low 4.4（维度 4）。这类数字散在 `docs.html`、`DESIGN.md`、`README.md`、
+//! `README.zh.md` 四处
 //! 散文里，改代码的人不会收到编译器提醒，所以它真的漂过：本轮实测到的现状是
 //! `SecureBegin` 把 op 从 45 抬到 46、控制面档从 8 抬到 9 之后，代码与语料测试都
 //! 是对的，`DESIGN.md` §4.2 却还写着「控制面 8 个」（那份清单里也没有 `SecureBegin`），
@@ -21,8 +22,8 @@ use treedb::engine::{
     REPLY_COUNT,
 };
 
-/// 被对账的三份文档。
-const DOCS: [&str; 3] = ["docs.html", "DESIGN.md", "README.md"];
+/// 被对账的四份文档（英文首页 `README.md`，中文对译 `README.zh.md`）。
+const DOCS: [&str; 4] = ["docs.html", "DESIGN.md", "README.md", "README.zh.md"];
 
 /// 真值集合：全部来自代码，一个都不写在测试里。
 struct Truth {
@@ -174,16 +175,25 @@ fn rules(t: &Truth) -> Vec<Rule> {
                 t.ro, t.tw, t.ctl
             ),
         ),
-        // ---- README.md ----
+        // ---- README.zh.md（中文；英文对译在 README.md）----
         mk(
-            "README.md",
+            "README.zh.md",
             "模块表",
             format!(
                 "{} 个 op / {} 个 Reply，条数是常量 `OP_COUNT` / `REPLY_COUNT`",
                 t.op, t.reply
             ),
         ),
-        mk("README.md", "全权限句", format!("全部 {} 个 op", t.op)),
+        mk("README.zh.md", "全权限句", format!("全部 {} 个 op", t.op)),
+        mk(
+            "README.md",
+            "模块表（英文）",
+            format!(
+                "{} ops and {} replies, counted by the `OP_COUNT` / `REPLY_COUNT` constants",
+                t.op, t.reply
+            ),
+        ),
+        mk("README.md", "全权限句（英文）", format!("access to all {} ops", t.op)),
     ]
 }
 
@@ -300,22 +310,25 @@ fn num_after(text: &str, anchor: &str) -> Option<usize> {
 
 /// 同一个测试总数写在不同文件里，也必须互相对得上。
 ///
-/// 这条规则管的是上一段那种漂移的另一半：`README.md` 的那两行与 `DESIGN.md` §9
+/// 这条规则管的是上一段那种漂移的另一半：`README.zh.md`（及对译 `README.md`）的那两行与 `DESIGN.md` §9
 /// 的分档清单说的是同一件事，但改一处不会有人提醒另一处 —— 本轮接手时 HEAD 实跑
 /// 328，`README.md` 还写着 327（上一笔加的是一条测试，没回头改这里）。总数本身
 /// 没有代码常量可指（一个 target 量不到全套件），所以这里只要求三份文档自洽，
 /// 外加 PG 档那句「多出的 N 条」等于两档之差。
 #[test]
 fn the_docs_agree_on_the_tier_totals() {
-    let readme = doc("README.md");
+    let readme = doc("README.zh.md");
+    let readme_en = doc("README.md");
     let design = doc("DESIGN.md");
     let html = doc("docs.html");
-    // 三份文档、两个档位：本轮实测到的现状是 `docs.html` 快速开始那两行停在
+    // 四份文档、两个档位：本轮实测到的现状是 `docs.html` 快速开始那两行停在
     // 159 / 190（`README.md` 与 `DESIGN.md` 已经跟着实跑更新），而旧规则只比
-    // README ↔ DESIGN，抓不到第三个文件。自洽面必须铺满三份。
+    // README ↔ DESIGN，抓不到第三个文件。自洽面必须铺满四份（README 双语各一份）。
     let anchors = [
-        ("README 默认档", "README.md", "# 默认档 "),
-        ("README PG 档", "README.md", "--features postgres-compat        # "),
+        ("README 默认档", "README.zh.md", "# 默认档 "),
+        ("README PG 档", "README.zh.md", "--features postgres-compat        # "),
+        ("README.en 默认档", "README.md", "# default: "),
+        ("README.en PG 档", "README.md", "--features postgres-compat        # "),
         ("DESIGN 默认档", "DESIGN.md", "`cargo test --release` = **"),
         ("DESIGN PG 档", "DESIGN.md", "`--features postgres-compat` = **"),
         ("DESIGN 多出的条数", "DESIGN.md", "多出的 "),
@@ -325,7 +338,8 @@ fn the_docs_agree_on_the_tier_totals() {
     let mut got: Vec<(String, usize)> = Vec::new();
     for (name, file, anchor) in anchors {
         let text = match file {
-            "README.md" => &readme,
+            "README.zh.md" => &readme,
+            "README.md" => &readme_en,
             "DESIGN.md" => &design,
             _ => &html,
         };
@@ -333,10 +347,19 @@ fn the_docs_agree_on_the_tier_totals() {
             .unwrap_or_else(|| panic!("{name}：在 {file} 里 `{anchor:?}` 后面接不到数字"));
         got.push((name.into(), n));
     }
-    let (rd, rp, dd, dp, extra, hd, hp) =
-        (got[0].1, got[1].1, got[2].1, got[3].1, got[4].1, got[5].1, got[6].1);
+    let (rd, rp, erd, erp, dd, dp, extra, hd, hp) = (
+        got[0].1, got[1].1, got[2].1, got[3].1, got[4].1, got[5].1, got[6].1, got[7].1, got[8].1,
+    );
     assert_eq!(rd, dd, "默认档总数：README 写 {rd}，DESIGN.md 写 {dd}");
     assert_eq!(rp, dp, "PG 档总数：README 写 {rp}，DESIGN.md 写 {dp}");
+    assert_eq!(
+        erd, dd,
+        "默认档总数：README.md（英文）写 {erd}，DESIGN.md 写 {dd}"
+    );
+    assert_eq!(
+        erp, dp,
+        "PG 档总数：README.md（英文）写 {erp}，DESIGN.md 写 {dp}"
+    );
     assert_eq!(hd, dd, "默认档总数：docs.html 写 {hd}，DESIGN.md 写 {dd}");
     assert_eq!(hp, dp, "PG 档总数：docs.html 写 {hp}，DESIGN.md 写 {dp}");
     assert_eq!(
